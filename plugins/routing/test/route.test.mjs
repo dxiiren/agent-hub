@@ -252,7 +252,7 @@ test("a read-only task that changed files in its folder is failed", async () => 
   const bad = fake({ run: () => { writeFileSync(join(d, "new.txt"), "x"); return { status: "completed", agentId: "A" }; } });
   const r = runRoute({ ...o, type: "summarise", cwd: d }, bad, r2);
   assert.equal(r.status, "failed-readonly-changed");
-  const ok = fake({ run: () => ({ status: "completed", agentId: "A" }) });
+  const ok = (a) => (a[0] === "logs" ? { text: "[User] q\nanswer\n" } : fake({ run: () => ({ status: "completed", agentId: "A" }) })(a));
   assert.equal(runRoute({ ...o, type: "summarise", cwd: d }, ok, r2).status, "completed");
 });
 test("an edit type that ends in `permission` outside a worktree returns a clear error, not a bare status", () => {
@@ -419,6 +419,7 @@ test("a read-only route whose agent stops on a read of a cwd file completes with
     if (a[0] === "run") return { status: "permission", agentId: "P" };
     if (a[0] === "pending") return [{ id: "R", agentId: "P", name: "read", kind: "read", paths: [path] }];
     if (a[0] === "wait") return { status: "idle" };
+    if (a[0] === "logs") return { text: "[User] q\nthe summary\n" };
     return {}; };
   const good = runRoute({ ...o, type: "summarise", cwd }, p, r2);
   assert.equal(good.status, "completed"); assert.equal(good.trace.length, 1);
@@ -837,7 +838,7 @@ test("a create call that times out is retried with backoff (HUBFIX3): fails twic
   assert.equal(startLimitS({}), 90); assert.equal(startLimitS({ startTimeout: "20s" }), 20); assert.equal(startLimitS({ startTimeout: "20s" }, { AGENT_HUB_START_TIMEOUT: "5s" }), 5);
   assert.equal(createRetries({}, {}), 2); assert.equal(createRetries({ createRetries: 0 }, {}), 0);
   let clock = 0; const runs = [], sleeps = [], archived = []; const GCWD = privDir();
-  const paseo = (a, opts) => { if (a[0] === "run") { runs.push(opts?.timeoutMs); clock += 20_000; return runs.length < 3 ? { error: "no answer in 20 s: the call was stopped" } : { agentId: "H3", status: "completed" }; } if (a[0] === "ls") return a.includes("--label") ? [{ id: "GHOST" + runs.length, cwd: GCWD, created: "just now" }] : []; if (a[0] === "archive") { archived.push(a[1]); return {}; } if (a[0] === "logs") return { text: "answer text" }; if (a[0] === "provider") return [{ provider: "qwen-code" }, { provider: "claude-clean" }]; return {}; };
+  let T; const paseo = (a, opts) => { if (a[0] === "run") { T = a[a.indexOf("--title") + 1]; runs.push(opts?.timeoutMs); clock += 20_000; return runs.length < 3 ? { error: "no answer in 20 s: the call was stopped" } : { agentId: "H3", status: "completed" }; } if (a[0] === "ls") return a.includes("--label") ? [{ id: "GHOST" + runs.length, cwd: GCWD, created: "just now", title: T }] : []; if (a[0] === "archive") { archived.push(a[1]); return {}; } if (a[0] === "logs") return { text: "answer text" }; if (a[0] === "provider") return [{ provider: "qwen-code" }, { provider: "claude-clean" }]; return {}; };
   const r = runRoute({ type: "review", prompt: "p", cwd: GCWD, session: "s", now: () => clock, sleep: (ms) => sleeps.push(ms), providerState: new Map([["qwen-code", true], ["claude-clean", true]]) }, paseo, { startTimeout: "20s", readOnlyModes: {}, routes: { review: ["qwen-code", "claude-clean"] } });
   assert.equal(r.used, "qwen-code"); assert.equal(runs.length, 3); assert.equal(runs[0], 20_000, "start-bound call");
   assert.deepEqual(sleeps, [5000, 10000], "backoff doubles");
@@ -896,7 +897,7 @@ test('a known-down endpoint is skipped at once with a one-line reason, and a fai
 
 test('the per-attempt time limit covers the RAM wait: what is left of it is all the agent gets', () => {
   let t = 0; const waits = [];
-  const p = (a) => { if (a[0] === "run") { waits.push(a[a.indexOf("--wait-timeout") + 1]); return { status: "completed", agentId: "A1" }; } return a[0] === "ls" ? [] : a[0] === "logs" ? "an answer" : {}; };
+  const p = (a) => { if (a[0] === "run") { waits.push(a[a.indexOf("--wait-timeout") + 1]); return { status: "completed", agentId: "A1" }; } return a[0] === "ls" ? [] : a[0] === "logs" ? { text: "[User] q\nan answer\n" } : {}; };
   const r = runRoute({ type: "summarise", prompt: "p", cwd: "/r", session: "s", waitTimeout: "20s", now: () => t, sleep: (ms) => { t += ms; }, freeMem: () => (t < 9000 ? 0.1 : 8), providerState: new Map([["qwen-code", true]]) },
     p, { slots: { "qwen-code": 1 }, routes: { summarise: ["qwen-code/m"] }, minFreeRamGb: 1, readOnlyEnforced: ["qwen-code"], readOnlyModes: { "qwen-code": "read-only" } });
   assert.equal(r.used, "qwen-code/m");
