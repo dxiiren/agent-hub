@@ -237,7 +237,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const run = asyncPaseo(opt("--home") ?? process.env.PASEO_HOME), olderThan = opt("--older-than") ? parseAge(opt("--older-than")) : REAP_AFTER_S, dry = a.includes("--dry-run");
   if (a.includes("--watch")) { // detached watchdog started by route.mjs: route is synchronous, so a caller's hard kill (timeout) runs no handler; this process waits for the route pid, kills it after --kill-after seconds, then reaps what it left (agents, workspaces, slots)
     const pid = Number(opt("--watch")), killAfter = Number(opt("--kill-after") ?? 0) * 1000, t0 = Date.now(); const alive = () => !pidDead(pid);
-    while (alive() && Date.now() - t0 < 3 * 3600_000) { if (killAfter && Date.now() - t0 >= killAfter) { try { process.kill(pid); } catch { /* gone */ } } await new Promise((r) => setTimeout(r, 2000)); }
+    const also = opt("--also") ? Number(opt("--also")) : null; // the supervisor route process: a caller's hard kill ends it, then the route must not run on alone
+    while (alive() && Date.now() - t0 < 3 * 3600_000) { if ((killAfter && Date.now() - t0 >= killAfter) || (also && pidDead(also))) { try { process.kill(pid); } catch { /* gone */ } } await new Promise((r) => setTimeout(r, 2000)); }
     await new Promise((r) => setTimeout(r, 1500)); const rd = runDir(); sweepDead(join(rd, "inflight"));
     try { for (const d of readdirSync(rd)) if (d.startsWith("session-")) sweepDead(join(rd, d, "inflight")); } catch { /* none */ }
     const r = await reapDeadRoutes({ run, dry: false }); console.log(JSON.stringify({ watched: pid, reaped: r })); process.exit(0);

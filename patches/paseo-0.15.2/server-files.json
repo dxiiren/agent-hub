@@ -1,6 +1,6 @@
 {
  "paseo": "0.15.2",
- "rev": 3,
+ "rev": 4,
  "files": [
   {
    "path": "dist/server/server/agent/provider-snapshot-manager.js",
@@ -20,7 +20,7 @@
     {
      "name": "probe-deadline",
      "find": "const DEFAULT_REFRESH_TIMEOUT_MS = 120000;",
-     "replace": "const DEFAULT_REFRESH_TIMEOUT_MS = 60000;"
+     "replace": "const DEFAULT_REFRESH_TIMEOUT_MS = 150000;"
     },
     {
      "name": "short-error",
@@ -36,7 +36,7 @@
     {
      "name": "rescan-30min",
      "find": "const DEFAULT_RESCAN_INTERVAL_MS = 5 * 60000;",
-     "replace": "/*agent-hub-server-rev:3*/const DEFAULT_RESCAN_INTERVAL_MS = 30 * 60000; // was 5 min: the full rescan runs git for every active workspace behind one queue; on 08-11 it never drained (getpaseo/paseo#3426, #8244)"
+     "replace": "/*agent-hub-server-rev:4*/const DEFAULT_RESCAN_INTERVAL_MS = 30 * 60000; // was 5 min: the full rescan runs git for every active workspace behind one queue; on 08-11 it never drained (getpaseo/paseo#3426, #8244)"
     },
     {
      "name": "reconcile-cooldown",

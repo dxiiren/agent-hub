@@ -1059,8 +1059,9 @@ function main(argv) {
   const entry = (() => { try { return acquireEntry({ dir: runDir(), max: maxInFlight(routes0), onWait: (n, m) => console.error(`route: ${n}/${m} routes already in flight: queued here (no daemon traffic) until a slot frees`) }); } catch { return { release() {}, waitedMs: 0 }; } })();
   if (entry === null) { console.error("route: gave up waiting 30 min for a free hub slot (maxInFlight in routes.local.json, env AGENT_HUB_MAX_INFLIGHT); nothing was started"); return 1; }
   { // HUBFIX2: a caller's hard kill (the 600 s `timeout`) runs no exit handler here (route is synchronous), so a detached watchdog waits for this pid, stops it at --timeout, and reaps its agents, workspaces and slots at once instead of up to 5 min later
-    const tmo = opt("--timeout") === undefined ? 0 : toSeconds(opt("--timeout"));
-    try { spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "reaper.mjs"), "--watch", String(process.pid), ...(tmo ? ["--kill-after", String(tmo)] : []), ...(home ? ["--home", home] : [])], { detached: true, stdio: "ignore", windowsHide: true }).unref(); } catch { /* the 5-minute reaper still covers it */ } }
+    // 06-12: with no --timeout a route had NO hard bound (goal4: a finished agent's route never returned). The supervisor (superviseRoute) answers at AGENT_HUB_ROUTE_MAX_S; this watcher stops the route a minute later if the supervisor is gone.
+    const tmo = opt("--timeout") === undefined ? (routeMaxS() + 60) : toSeconds(opt("--timeout"));
+    try { spawn(process.execPath, [join(dirname(fileURLToPath(import.meta.url)), "reaper.mjs"), "--watch", String(process.pid), ...(tmo ? ["--kill-after", String(tmo)] : []), ...(home ? ["--home", home] : []), ...(process.env.AGENT_HUB_SUPERVISOR_PID ? ["--also", process.env.AGENT_HUB_SUPERVISOR_PID] : [])], { detached: true, stdio: "ignore", windowsHide: true }).unref(); } catch { /* the 5-minute reaper still covers it */ } }
   process.on("exit", () => entry.release()); // every exit path, including process.exit(130) from a signal
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.random() * 2000); // stagger: many parallel routes must not hit the daemon in the same instant
   try { migrate(); } catch { /* best effort: an unreadable config is reported by the route itself */ } // idempotent: converts an older install's presets/twins and stale read-only modes before any task is routed
@@ -1104,4 +1105,24 @@ export function noRunLine(res) {
   const t = (res?.trace ?? []).map((x) => `${x.provider ?? "?"}: ${String(x.skip ?? x.error ?? "no result").slice(0, 120)}`);
   return "route: " + (res?.used ? "completed with an empty answer on " + res.used : "no provider ran") + (t.length ? " (" + t.join("; ") + ")" : "") + ": retry, or pass --provider to pick one";
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) { const c = main(process.argv.slice(2)); if (c !== null) process.exit(c); }
+/** Hard wall-clock bound for a whole route (spec 002 / goal4 06-12: a route whose agent had finished never returned, and nothing bounded it). */
+export const routeMaxS = (env = process.env) => Number(env.AGENT_HUB_ROUTE_MAX_S) || 5400;
+export const timeoutResult = (limitS, agents = []) => ({ used: null, status: "route-timeout", agents, error: `ROUTE_TIMEOUT: the route did not finish within ${limitS} s and was stopped (AGENT_HUB_ROUTE_MAX_S / --timeout). Its agents are archived by the reaper; files an agent already wrote stay in the folder it worked in: check git status there.` });
+/** A task route runs in a child process (route.mjs is synchronous, so only another process can enforce a deadline). The child shares stdout/stderr; at the limit the child is stopped (exact pid) and ROUTE_TIMEOUT is printed here. */
+function superviseRoute(argv) {
+  const limitS = argv.includes("--timeout") ? toSeconds(argv[argv.indexOf("--timeout") + 1]) : routeMaxS();
+  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), ...argv], { stdio: "inherit", windowsHide: true, env: { ...process.env, AGENT_HUB_SUPERVISED: "1", AGENT_HUB_SUPERVISOR_PID: String(process.pid) } });
+  const timer = setTimeout(() => {
+    let agents = []; try { agents = (JSON.parse(readFileSync(join(runDir(), `agents-${child.pid}.json`), "utf8")).agents ?? []).map((x) => x.id).filter(Boolean); } catch { /* none yet */ }
+    try { child.kill(); } catch { /* gone */ }
+    console.log(JSON.stringify(timeoutResult(limitS, agents))); process.exit(1);
+  }, limitS * 1000);
+  child.on("exit", (code, sig) => { clearTimeout(timer); process.exit(code ?? (sig ? 1 : 0)); });
+  child.on("error", () => { clearTimeout(timer); const c = main(argv); if (c !== null) process.exit(c); });
+}
+const isTaskRoute = (argv) => argv.length >= 2 && argv[0] !== "reply" && !argv[0].startsWith("-") && !argv.includes("--help");
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const argv = process.argv.slice(2);
+  if (process.env.AGENT_HUB_SUPERVISED !== "1" && process.env.AGENT_HUB_NO_SUPERVISOR !== "1" && isTaskRoute(argv)) superviseRoute(argv);
+  else { const c = main(argv); if (c !== null) process.exit(c); }
+}

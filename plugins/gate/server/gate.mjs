@@ -258,7 +258,7 @@ export function runGate(cwd, opts = {}) {
   if (!existsSync(cwd)) return { status: "FAIL", noRepo: true, reasons: ["gate folder does not exist: " + cwd + " (the agent worktree was removed or is not visible to the gate; nothing was scanned)"], files: 0, changed: 0, ranCmd: false, ...(opts.readOnly ? { readOnly: true } : {}) };
   // read-only task: nothing may have changed (the caller compares gitSig before/after), so the diff, history and ignored-file scans have nothing to judge; only the gate command runs
   if (opts.readOnly) {
-    if (cmd) { const r = spawnSync(cmd, { cwd, shell: true, encoding: "utf8", timeout: 120_000, env: GATE_ENV }); if (r.status !== 0) reasons.push(`gate cmd exit ${r.status}: ` + (r.stderr || r.stdout || "").trim().slice(-300)); }
+    if (cmd) { const r = runGateCmd(cmd, cwd); if (r.status !== 0) reasons.push(gateCmdReason(r)); }
     return { status: reasons.length ? "FAIL" : "PASS", noRepo: false, reasons, files: 0, changed: 0, ranCmd: Boolean(cmd), readOnly: true };
   }
   let diff = "", hist = "", files = [], raw = [], deleted = new Set();
@@ -319,11 +319,19 @@ export function runGate(cwd, opts = {}) {
   const bad = [...raw.filter((f) => forbid && rx(forbid).test(f)), ...files.filter((f) => allow && !rx(allow).test(f))];
   if (bad.length) reasons.push("path not allowed: " + bad.join(","));
   if (cmd) {
-    const r = spawnSync(cmd, { cwd, shell: true, encoding: "utf8", timeout: 120_000, env: GATE_ENV });
-    if (r.status !== 0) reasons.push(`gate cmd exit ${r.status}: ` + (r.stderr || r.stdout || "").trim().slice(-300));
+    const r = runGateCmd(cmd, cwd);
+    if (r.status !== 0) reasons.push(gateCmdReason(r));
   }
   return { status: reasons.length ? "FAIL" : "PASS", noRepo: !inRepo, reasons, files: files.length, changed: added.length + removed.length, ranCmd: Boolean(cmd) };
 }
+
+/** Seconds a gate command may run. Was a fixed 120 s: a real row gate (cargo build + tests, 3-10 min) always "failed" by timeout and the route re-prompted a finished agent (goal4 SUP-HOST-001, 06-12). Env AGENT_HUB_GATE_TIMEOUT_S, default 900. */
+export const gateTimeoutMs = (env = process.env) => (Number(env.AGENT_HUB_GATE_TIMEOUT_S) || 900) * 1000;
+export function runGateCmd(cmd, cwd, timeout = gateTimeoutMs()) {
+  const r = spawnSync(cmd, { cwd, shell: true, encoding: "utf8", timeout, env: GATE_ENV, killSignal: "SIGKILL", windowsHide: true });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, timedOut: r.error?.code === "ETIMEDOUT", timeoutS: Math.round(timeout / 1000) };
+}
+export const gateCmdReason = (r) => r.timedOut ? `gate cmd timed out after ${r.timeoutS} s (raise AGENT_HUB_GATE_TIMEOUT_S if the command is just slow)` : `gate cmd exit ${r.status}: ` + (r.stderr || r.stdout || "").trim().slice(-300);
 
 /** Attempt logic (decision 47): first failure -> RETRY (re-prompt once), second -> FAIL (back to the caller). */
 export function decide(prevAttempts, result, retryOff = false) {
