@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { createWorktree, localWorktree, projectWorktreeDir, wtCreateMax } from "../route.mjs";
-import { removeOwnWorktree, drainSpool, spoolCleanup } from "../guards.mjs";
+import { drainSpool, spoolCleanup } from "../guards.mjs";
+import { removeOwnWorktree } from "../own-worktree.mjs";
 
 const sh = (cwd, ...a) => spawnSync("git", ["-C", cwd, ...a], { encoding: "utf8" });
 const repo = () => { const d = mkdtempSync(join(tmpdir(), "wtl-")); sh(d, "init", "-q"); sh(d, "config", "user.email", "t@t"); sh(d, "config", "user.name", "t"); writeFileSync(join(d, "a.txt"), "x"); sh(d, "add", "."); sh(d, "commit", "-qm", "i"); return { d, base: sh(d, "rev-parse", "HEAD").stdout.trim() }; };
@@ -54,7 +55,7 @@ test("drainSpool: one workspace ls for N jobs, own worktrees removed locally, no
   ws.forEach((w, i) => spoolCleanup(runDir, { agentId: "A" + i, wt: { name: w.name, path: w.worktreePath, own: true }, cwd: d }));
   const calls = [];
   const run = async (a) => { calls.push(a); return a[0] === "workspace" && a[1] === "ls" ? [] : {}; };
-  const done = await drainSpool({ runDir, run, archiveAgent: async () => true });
+  const done = await drainSpool({ runDir, run, archiveAgent: async () => true, removeOwn: removeOwnWorktree });
   assert.equal(done.length, 3);
   assert.equal(calls.filter((a) => a[0] === "workspace" && a[1] === "ls").length, 1);
   assert.equal(calls.filter((a) => a[0] === "worktree").length, 0);

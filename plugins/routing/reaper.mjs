@@ -14,7 +14,8 @@ import { listState, readStateJson, runDir } from "./runstate.mjs";
 import { sweepDead } from "./entry-gate.mjs";
 import { ownedDir, readOwned, ghostOf, clearPending } from "./owned.mjs";
 import { spawnSyncSafe } from "./spawn-safe.mjs";
-import { removeOwnWorktree, PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, reprobeErrorProviders } from "./guards.mjs";
+import { PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, reprobeErrorProviders } from "./guards.mjs";
+import { removeOwnWorktree } from "./own-worktree.mjs";
 
 const FINISHED = /^(idle|closed|error|completed|stopped|failed)$/i;
 export const RUN_MARGIN_S = Number(process.env.AGENT_HUB_REAP_MARGIN_S) || 5 * 60; // the env override is for the throwaway-hub proof
@@ -205,7 +206,7 @@ export async function reapOnce({ run, env = process.env, home = env.PASEO_HOME, 
   let ghosts = { archived: [] }; if (opts.ghosts !== false) { try { ghosts = await reapGhostWorkspaces({ run, home, dry: opts.dry }); } catch { /* next pass */ } }
   let folders = { removed: [] }; if (opts.ghosts !== false) { try { folders = await reapWorktreeFolders({ run, home, dry: opts.dry }); } catch { /* next pass */ } }
   let spooled = [], stuck = []; // guards.mjs: off-slot cleanup of finished routes, and slots held by routes whose agents went silent
-  if (!opts.dry) { try { spooled = await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent }); } catch { /* next pass */ } try { stuck = await reapStuckRoutes({ runDir: runDir(), run, archiveAgent }); } catch { /* next pass */ } }
+  if (!opts.dry) { try { spooled = await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent, removeOwn: removeOwnWorktree }); } catch { /* next pass */ } try { stuck = await reapStuckRoutes({ runDir: runDir(), run, archiveAgent }); } catch { /* next pass */ } }
   let dupes = []; if (!opts.dry && opts.dupes !== false) { try { dupes = (await archivePermanentDuplicates({ run, home })).archived; } catch { /* next pass */ } } // duplicate records of a permanent folder (the folder is never touched)
   return { dead, ...fin, ghosts: ghosts.archived, folders: folders.removed, dupes, ...(ghosts.failed ? { ghostsFailed: ghosts.failed } : {}), spooled, stuck };
 }
@@ -244,7 +245,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     const r = await reapDeadRoutes({ run, dry: false }); console.log(JSON.stringify({ watched: pid, reaped: r })); process.exit(0);
   }
   if (a.includes("--spool")) { // HUBFIX3: keep draining until the spool is empty (a failed job used to wait for the NEXT finished route); at most 10 min, 15 s apart
-    const all = []; const t0 = Date.now(); for (;;) { all.push(...await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent })); if (!spoolStats(runDir()).count || Date.now() - t0 > 600_000) break; await new Promise((r) => setTimeout(r, 15_000)); }
+    const all = []; const t0 = Date.now(); for (;;) { all.push(...await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent, removeOwn: removeOwnWorktree })); if (!spoolStats(runDir()).count || Date.now() - t0 > 600_000) break; await new Promise((r) => setTimeout(r, 15_000)); }
     console.log(JSON.stringify({ spooled: all, left: spoolStats(runDir()).count })); process.exit(0); } // detached worker started by a finished route
   if (a.includes("--prune-offline")) { // daemon STOPPED: drop archived records (backup first) so boot-time git reconciliation has nothing to scan
     const home = opt("--home") ?? process.env.PASEO_HOME ?? join(os.homedir(), ".paseo"); const port = process.env.AGENT_HUB_PORT ?? "6767"; const up = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(3000) }).then(() => true, () => false);

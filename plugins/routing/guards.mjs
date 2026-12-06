@@ -3,7 +3,6 @@
 //   1 workspace cap (refuse new routes over WORKSPACE_CAP) + sweep of idle workspaces      2 cleanup spool: a route frees its slot when the agent answered; archive runs off-slot
 //   3 stuck-route watchdog (no agent progress for STUCK_S)                                  4 healthLine() for `agent-hub doctor`
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { held } from "./entry-gate.mjs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
@@ -186,15 +185,6 @@ export async function archiveWorkspacesAt(run, path, snapshot = null) {
   return ok;
 }
 
-/** Spec 002 R4: remove a worktree the hub made with `git worktree add` (no daemon call). True when it is gone (or never existed). */
-export function removeOwnWorktree(path, name, cwd, git = (c, a) => spawnSync("git", ["-C", c, ...a], { encoding: "utf8", timeout: 60000, windowsHide: true })) {
-  let ok = true;
-  const r = git(cwd && existsSync(cwd) ? cwd : path, ["worktree", "remove", "--force", path]);
-  if (r?.status !== 0 && existsSync(path)) { try { rmSync(path, { recursive: true, force: true }); git(cwd, ["worktree", "prune"]); } catch { ok = false; } }
-  if (name) git(cwd && existsSync(cwd) ? cwd : path, ["branch", "-D", name]);
-  return ok && !existsSync(path);
-}
-
 // ---- 2. cleanup spool: the route frees its slot as soon as the agent answered; this runs afterwards
 export const SPOOL_GIVEUP_S = 24 * 3600;
 export const spoolDir = (runDir) => join(runDir, "cleanup");
@@ -204,7 +194,7 @@ export function spoolCleanup(runDir, job) {
   writeFileSync(f, JSON.stringify({ ...job, at: Date.now() })); return f;
 }
 /** Archive what the spooled jobs name (agent, then its worktree + workspace). A failed job stays for the next pass. -> ids done. */
-export async function drainSpool({ runDir, run, archiveAgent, concurrency = 2, stopAgent = null, stopConcurrency = 4 }) {
+export async function drainSpool({ runDir, run, archiveAgent, concurrency = 2, stopAgent = null, stopConcurrency = 4, removeOwn = null }) {
   const d = spoolDir(runDir); let files = []; try { files = readdirSync(d).filter((f) => f.endsWith(".json")); } catch { return []; }
   const done = []; let i = 0;
   let snapP = null; const snap = () => (snapP ??= run(["workspace", "ls", "--json"]).catch(() => null)); // one `workspace ls` per pass (spec 002 R5)
@@ -218,7 +208,7 @@ export async function drainSpool({ runDir, run, archiveAgent, concurrency = 2, s
       if (job.agentId) ok = await archiveAgent(run, job.agentId);
       if (ok && job.workspaceId) { const r = await run(["workspace", "archive", job.workspaceId, "--json"]); if (r?.error && !/not found|archived/i.test(String(r.error))) ok = false; } // the route's own workspace, only after its agent is gone
       if (ok && job.wt?.path) ok = await archiveWorkspacesAt(run, job.wt.path, await snap()); // every record of the route's worktree, before the worktree itself
-      if (ok && job.wt?.own && job.wt.path) { ok = removeOwnWorktree(job.wt.path, job.wt.name, job.cwd); }
+      if (ok && job.wt?.own && job.wt.path && removeOwn) { ok = removeOwn(job.wt.path, job.wt.name, job.cwd); } // removal helper is injected by the reaper (own-worktree.mjs)
       else if (ok && job.wt?.name) { const r = await run(["worktree", "archive", job.wt.name, ...(job.cwd ? ["--cwd", job.cwd] : [])]); if (r?.error && !/not found|archived|no such|requires a git repository/i.test(String(r.error))) ok = false; }
       // 06-12: a job whose repo folder is gone fails "requires a git repository" for ever (3 jobs sat 21 days, `reaper --spool` looped on them for its whole 10 min): past SPOOL_GIVEUP_S it is dropped
       if (!ok && Date.now() - (Number(job.at) || 0) > SPOOL_GIVEUP_S * 1000) ok = true;

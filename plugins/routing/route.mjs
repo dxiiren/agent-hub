@@ -23,7 +23,8 @@ import { grantMcp, loadMcpAllow, MCP_ENV } from "./mcp-grant.mjs";
 import { runDir, readStateJson, tryWriteState, paseoHome } from "./runstate.mjs";
 import { acquireEntry, maxInFlight } from "./entry-gate.mjs";
 import { markOwned, markPending, clearPending, ghostOf, newNonce } from "./owned.mjs";
-import { recordHubWorktree, spoolCleanup, workspaceCapError, removeOwnWorktree } from "./guards.mjs";
+import { recordHubWorktree, spoolCleanup, workspaceCapError } from "./guards.mjs";
+import { removeOwnWorktree } from "./own-worktree.mjs";
 import { effectiveBudget, chainOrder, costGb, laptopNow, availableGb, dropWslCache, heldIn, kindOf } from "./budget.mjs";
 
 /** The Windows npm shim paseo.cmd cuts multi-line args, so run the CLI entry through node directly. */
