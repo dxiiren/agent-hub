@@ -186,6 +186,7 @@ export async function archiveWorkspacesAt(run, path) {
 }
 
 // ---- 2. cleanup spool: the route frees its slot as soon as the agent answered; this runs afterwards
+export const SPOOL_GIVEUP_S = 24 * 3600;
 export const spoolDir = (runDir) => join(runDir, "cleanup");
 export function spoolCleanup(runDir, job) {
   const d = spoolDir(runDir); mkdirSync(d, { recursive: true });
@@ -206,7 +207,9 @@ export async function drainSpool({ runDir, run, archiveAgent, concurrency = 2, s
       if (job.agentId) ok = await archiveAgent(run, job.agentId);
       if (ok && job.workspaceId) { const r = await run(["workspace", "archive", job.workspaceId, "--json"]); if (r?.error && !/not found|archived/i.test(String(r.error))) ok = false; } // the route's own workspace, only after its agent is gone
       if (ok && job.wt?.path) ok = await archiveWorkspacesAt(run, job.wt.path); // every record of the route's worktree, before the worktree itself
-      if (ok && job.wt?.name) { const r = await run(["worktree", "archive", job.wt.name, ...(job.cwd ? ["--cwd", job.cwd] : [])]); if (r?.error && !/not found|archived|no such/i.test(String(r.error))) ok = false; }
+      if (ok && job.wt?.name) { const r = await run(["worktree", "archive", job.wt.name, ...(job.cwd ? ["--cwd", job.cwd] : [])]); if (r?.error && !/not found|archived|no such|requires a git repository/i.test(String(r.error))) ok = false; }
+      // 06-12: a job whose repo folder is gone fails "requires a git repository" for ever (3 jobs sat 21 days, `reaper --spool` looped on them for its whole 10 min): past SPOOL_GIVEUP_S it is dropped
+      if (!ok && Date.now() - (Number(job.at) || 0) > SPOOL_GIVEUP_S * 1000) ok = true;
       if (ok) { rmSync(f, { force: true }); done.push(job.agentId ?? job.wt?.name); }
     }
   }));
