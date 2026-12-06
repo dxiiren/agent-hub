@@ -14,7 +14,7 @@ import { listState, readStateJson, runDir } from "./runstate.mjs";
 import { sweepDead } from "./entry-gate.mjs";
 import { ownedDir, readOwned, ghostOf, clearPending } from "./owned.mjs";
 import { spawnSyncSafe } from "./spawn-safe.mjs";
-import { PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, reprobeErrorProviders } from "./guards.mjs";
+import { removeOwnWorktree, PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, reprobeErrorProviders } from "./guards.mjs";
 
 const FINISHED = /^(idle|closed|error|completed|stopped|failed)$/i;
 export const RUN_MARGIN_S = Number(process.env.AGENT_HUB_REAP_MARGIN_S) || 5 * 60; // the env override is for the throwaway-hub proof
@@ -64,7 +64,7 @@ export async function reapDeadRoutes({ run, dir = runDir(), dead = pidDead, dry 
     if (!dry) {
       await pmap(ids, (id) => archiveAgent(run, id), concurrency);
       for (const w of rec.workspaces ?? []) await run(["workspace", "archive", w, "--json"]); // after its agents were archived above
-      for (const a of rec.agents ?? []) if (a.wt?.name && rec.cwd) await run(["worktree", "archive", a.wt.name, "--cwd", rec.cwd]);
+      for (const a of rec.agents ?? []) if (a.wt?.name && rec.cwd) { if (a.wt.own && a.wt.path) removeOwnWorktree(a.wt.path, a.wt.name, rec.cwd); else await run(["worktree", "archive", a.wt.name, "--cwd", rec.cwd]); }
       try { rmSync(join(dir, f), { force: true }); } catch { /* retried next time */ }
     }
     done.push(...ids);
@@ -237,7 +237,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const run = asyncPaseo(opt("--home") ?? process.env.PASEO_HOME), olderThan = opt("--older-than") ? parseAge(opt("--older-than")) : REAP_AFTER_S, dry = a.includes("--dry-run");
   if (a.includes("--watch")) { // detached watchdog started by route.mjs: route is synchronous, so a caller's hard kill (timeout) runs no handler; this process waits for the route pid, kills it after --kill-after seconds, then reaps what it left (agents, workspaces, slots)
     const pid = Number(opt("--watch")), killAfter = Number(opt("--kill-after") ?? 0) * 1000, t0 = Date.now(); const alive = () => !pidDead(pid);
-    while (alive() && Date.now() - t0 < 3 * 3600_000) { if (killAfter && Date.now() - t0 >= killAfter) { try { process.kill(pid); } catch { /* gone */ } } await new Promise((r) => setTimeout(r, 2000)); }
+    const also = opt("--also") ? Number(opt("--also")) : null; // the supervisor route process: a caller's hard kill ends it, then the route must not run on alone
+    while (alive() && Date.now() - t0 < 3 * 3600_000) { if ((killAfter && Date.now() - t0 >= killAfter) || (also && pidDead(also))) { try { process.kill(pid); } catch { /* gone */ } } await new Promise((r) => setTimeout(r, 2000)); }
     await new Promise((r) => setTimeout(r, 1500)); const rd = runDir(); sweepDead(join(rd, "inflight"));
     try { for (const d of readdirSync(rd)) if (d.startsWith("session-")) sweepDead(join(rd, d, "inflight")); } catch { /* none */ }
     const r = await reapDeadRoutes({ run, dry: false }); console.log(JSON.stringify({ watched: pid, reaped: r })); process.exit(0);
