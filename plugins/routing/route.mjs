@@ -79,7 +79,7 @@ export function cliPaseo(home, env = process.env, spawn = spawnSync) {
     const timeout = opts.timeoutMs ?? (create ? createTimeoutS(env) * 1000 : text ? logsTimeoutS(env) * 1000 : long ? 15 * 60_000 : 2 * 60_000);
     const call = () => spawn(cmd, [...pre, ...cliArgs(args, home, !text)], { encoding: "utf8", timeout, killSignal: "SIGKILL", env });
     let r = call();
-    if (text && r.error?.code === "ETIMEDOUT") { r = call(); if (r.error?.code === "ETIMEDOUT") return { error: `logs call hung and was killed after 2 x ${logsTimeoutS(env)} s` }; }
+    if (text && !opts.timeoutMs && r.error?.code === "ETIMEDOUT") { r = call(); if (r.error?.code === "ETIMEDOUT") return { error: `logs call hung and was killed after 2 x ${logsTimeoutS(env)} s` }; }
     if (opts.timeoutMs && r.error?.code === "ETIMEDOUT") return { error: `no answer in ${Math.round(opts.timeoutMs / 1000)} s: the call was stopped` };
     if (create && r.error?.code === "ETIMEDOUT") return { error: `CREATE_TIMEOUT: the daemon did not create the agent within ${createTimeoutS(env)} s (saturated daemon or a provider that stalls at initialize; upstream Paseo, not a worktree bug). Check \`paseo ls\` and the laptop load, then retry; raise AGENT_HUB_CREATE_TIMEOUT_S if the host is just slow.` };
     const out = r.stdout || "";
@@ -981,7 +981,17 @@ ${parts.join(String.fromCharCode(10).repeat(2))}` : prompt;
 }
 
 /** `route --status <agentId>`: what a route that was cut off (caller timeout, Ctrl-C) would have returned: the agent's status, the plugin's gate state and its last answer. */
-export function runStatus(id, paseo, dir = gateDir(), gate = runGate, routes = {}) {
+/** `--status` is a probe that a driver calls every minute: it must answer in seconds. 14-11..06-12: the CLI default (2 min per call, 6 retries on a busy daemon, logs read twice, the caller's gate command run) held a probe 15-25 min. Every call gets min(per-call cap, time left); after the deadline a call answers {error} at once, and no retry is made. */
+export function boundedPaseo(paseo, { deadlineMs = Number(process.env.AGENT_HUB_STATUS_DEADLINE_S ?? 15) * 1000, callMs = 7000, now = Date.now } = {}) {
+  const end = now() + deadlineMs;
+  return (args, opts = {}) => {
+    const left = end - now();
+    if (left < 500) return { error: `status deadline of ${Math.round(deadlineMs / 1000)} s reached before \`paseo ${args[0]}\`` };
+    return paseo(args, { ...opts, timeoutMs: Math.min(callMs, left), noRetry: true });
+  };
+}
+
+export function runStatus(id, paseo, dir = gateDir(), gate = runGate, routes = {}, { skipGate = false, answerRetryMs } = {}) {
   if (!AGENT_ID_RE.test(id ?? "")) return { error: "not an agent id: " + String(id).slice(0, 60) };
   const i = paseo(["inspect", id]);
   if (!i || i.error) return { agentId: id, error: String(i?.error ?? "no answer from the daemon").slice(0, 200) };
@@ -991,7 +1001,7 @@ export function runStatus(id, paseo, dir = gateDir(), gate = runGate, routes = {
   let out = { agentId: id, status: done ? "completed" : st || "unknown", agentStatus: i.Status, archived: i.Archived === true, cwd: i.Cwd, gate: g ? { status: g.status ?? null, attempts: g.attempts ?? 0 } : null, ...(done ? {} : { hint: "the agent is still working; ask again later" }) };
   // A route cut off before its caller-side gate ran leaves the request unclaimed and no gate state: "completed, gate null" would accept a no-op edit. Run the requested gate now.
   const cwd = i.Cwd ? (agentCwd(paseo, id) ?? i.Cwd) : null;
-  const req = !g && done && cwd ? peekRequest(dir, id) : null;
+  const req = !g && done && cwd && !skipGate ? peekRequest(dir, id) : null;
   if (req && req.readOnly) { // read-only: the work tree must be unchanged (fingerprint taken at start), then the gate command if any; no diff/ignored-file scan
     const reasons = []; { const why = roProblem(cwd, req); if (why) reasons.push(why); }
     if (req.cmd) reasons.push(...(gate(cwd, { cmd: req.cmd, readOnly: true }).reasons ?? []));
@@ -1000,7 +1010,7 @@ export function runStatus(id, paseo, dir = gateDir(), gate = runGate, routes = {
     const r = judgeNoDiff(gate(cwd, gateOpts(routes, cwd, req.cmd, req.base, req.maxLines)), cwd);
     out = { ...out, status: r.status === "PASS" ? "completed" : "gate-failed", gate: { status: r.status, reasons: r.reasons ?? [], attempts: 0, ranBy: "status" } };
   }
-  return withAnswer(out, paseo);
+  return withAnswer(skipGate && done && !g ? { ...out, gateNotRun: "status never runs the caller's gate command (it can take minutes); the route's own run or its caller owns the gate result" } : out, paseo, answerRetryMs);
 }
 
 /** A bare `claude` / `claude-clean` pin has no model and falls to the account default (14-11: Opus, $0.479 for 981 tokens). It becomes claude-clean/claude-haiku-5-5; an explicit model is left alone. */
@@ -1015,7 +1025,7 @@ const ROUTE_T0 = Date.now();
 function main(argv) {
   if (argv[0] === "--status") {
     const home = absPath(argv.includes("--home") ? argv[argv.indexOf("--home") + 1] : process.env.PASEO_HOME);
-    const res = runStatus(argv[1], withRetry(cliPaseo(home)), undefined, runGate, loadRoutes());
+    const res = runStatus(argv[1], boundedPaseo(cliPaseo(home)), undefined, runGate, loadRoutes(), { skipGate: true, answerRetryMs: 0 });
     console.log(JSON.stringify(res)); return res.error || res.status === "gate-failed" ? 1 : 0;
   }
   if (argv[0] === "--resolve") { // print what an alias maps to right now
