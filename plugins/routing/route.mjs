@@ -24,6 +24,7 @@ import { runDir, readStateJson, tryWriteState, paseoHome } from "./runstate.mjs"
 import { acquireEntry, maxInFlight } from "./entry-gate.mjs";
 import { markOwned, markPending, clearPending, ghostOf, newNonce } from "./owned.mjs";
 import { recordHubWorktree, spoolCleanup, workspaceCapError } from "./guards.mjs";
+import { removeOwnWorktree } from "./own-worktree.mjs";
 import { effectiveBudget, chainOrder, costGb, laptopNow, availableGb, dropWslCache, heldIn, kindOf } from "./budget.mjs";
 
 /** The Windows npm shim paseo.cmd cuts multi-line args, so run the CLI entry through node directly. */
@@ -109,16 +110,39 @@ export function withRetry(paseo, { tries = 6, sleep = (ms) => Atomics.wait(new I
 
 /** Where Paseo puts a worktree: <home>/worktrees/<project hash>/<name>; found on disk, so asking the daemon is not needed. */
 export const findWorktreeDir = (home, name) => { try { const r = join(home || join(os.homedir(), ".paseo"), "worktrees"); for (const h of readdirSync(r)) { const d = join(r, h, name); if (existsSync(join(d, ".git"))) return d.split(sep).join("/"); } } catch { /* none yet */ } return null; };
+/** Max concurrent worktree/workspace creates across routes (spec 002 R3: was 2; the local `git worktree add` holds a slot ~2 s). */
+export const wtCreateMax = (env = process.env) => Math.max(1, Number(env.AGENT_HUB_WTCREATE_MAX) || 4);
+const gitRun = (cwd, args, timeout = 60000) => spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", timeout, windowsHide: true });
+/** Spec 002 R1: the <home>/worktrees/<project hash> folder Paseo uses for this repo: the hash dir whose worktrees belong to the repo's common git dir, else a new `hub<sha1>` one. */
+export function projectWorktreeDir(home, cwd, git = gitRun) {
+  const root = join(home || join(os.homedir(), ".paseo"), "worktrees");
+  const r = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]); const common = String(r?.stdout ?? "").trim();
+  if (r?.status !== 0 || !common) return null;
+  const key = (x) => String(x).split("\\").join("/").replace(/\/+$/, "").toLowerCase(), ck = key(common);
+  try { for (const h of readdirSync(root)) { for (const n of readdirSync(join(root, h))) { try { const g = readFileSync(join(root, h, n, ".git"), "utf8"); const m = /^gitdir:\s*(.+)$/m.exec(g); if (m) { if (key(m[1]).startsWith(ck + "/worktrees/")) return join(root, h); break; } } catch { /* not a worktree folder: next */ } } } } catch { /* no root yet */ }
+  return join(root, "hub" + createHash("sha1").update(ck).digest("hex").slice(0, 8));
+}
+/** Spec 002 R1: `git worktree add` run by the hub itself (2.3 s measured) instead of the daemon's saturated git queue (median 10.6 s, p90 25.6 s). null = could not: the caller falls back to `paseo worktree create`. */
+export function localWorktree(o, name, { git = gitRun, dirOf = projectWorktreeDir } = {}) {
+  try {
+    const parent = dirOf(o.home, o.cwd, git); if (!parent) return null;
+    const dir = join(parent, name);
+    const r = git(o.cwd, ["worktree", "add", "-b", name, dir, o.base]);
+    if (r?.status !== 0 || !existsSync(join(dir, ".git"))) { git(o.cwd, ["worktree", "remove", "--force", dir]); git(o.cwd, ["branch", "-D", name]); return null; }
+    return { name, branchName: name, worktreePath: dir.split(sep).join("/"), own: true };
+  } catch { return null; }
+}
 /**
  * `paseo worktree create` through a busy daemon (08-11: 80 active workspaces behind one git queue, a create took 4-15 min while the CLI gives up after 60 s). Never resent: the CLI's own 60 s timeout used to be retried 6 times
  * with the same branch (daemon log: "branch already exists" x5), and every provider of the chain created again, so one stuck route filled the daemon with 30 creates. Now ONE create per branch (at most 2 at once across
  * routes), progress on stderr, and after a client timeout the worktree folder is awaited on disk until `AGENT_HUB_CREATE_TIMEOUT_S` (240 s). Still absent: { daemonBusy } and the route stops (a provider cannot fix that).
  */
-export function createWorktree(paseo, o, { sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now, log = (m) => console.error(m), find = findWorktreeDir, limitS = createTimeoutS() } = {}) {
+export function createWorktree(paseo, o, { sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms), now = Date.now, log = (m) => console.error(m), find = findWorktreeDir, limitS = createTimeoutS(), local = localWorktree } = {}) {
   const name = "route-" + randomBytes(5).toString("hex"), t0 = now();
-  let gate = null; if (o.ledgerDir) { try { gate = acquireEntry({ dir: join(o.ledgerDir, "wtcreate"), max: 2, waitMs: limitS * 1000, onWait: () => log("route: another worktree create is in progress: waiting for it (keeps the daemon's git queue short)") }); } catch { /* no gate */ } if (gate === null) return { daemonBusy: true, error: `WORKTREE_BUSY: waited ${limitS} s for a free create slot; other routes are creating worktrees: retry later` }; }
+  let gate = null; if (o.ledgerDir) { try { gate = acquireEntry({ dir: join(o.ledgerDir, "wtcreate"), max: wtCreateMax(), waitMs: limitS * 1000, onWait: () => log("route: another worktree create is in progress: waiting for it (keeps the daemon's git queue short)") }); } catch { /* no gate */ } if (gate === null) return { daemonBusy: true, error: `WORKTREE_BUSY: waited ${limitS} s for a free create slot; other routes are creating worktrees: retry later` }; }
   try {
     log("route: creating the worktree (a busy daemon can take minutes; it is created once, not retried)");
+    const mine = local(o, name); if (mine) { log(`route: worktree ready (local git, ${Math.round((now() - t0) / 1000)} s)`); return mine; } // spec 002: outside the daemon queue; any failure falls back below
     const c = paseo(["worktree", "create", "--mode", "branch-off", "--new-branch", name, "--base", o.base, "--cwd", o.cwd], { noRetry: true });
     if (c?.worktreePath && !c.error) return c;
     if (!/timeout|no answer|DAEMON_REQUEST_TIMEOUT|unreachable/i.test(String(c?.error ?? ""))) return c;
@@ -521,7 +545,7 @@ const dropPark = (agentId, dir = parkDir()) => { try { const f = parkFile(dir, a
 /** Stop and archive a parked agent (and its route-created worktree). */
 export function retireParked(paseo, rec) {
   { const r = paseo(["archive", rec.agentId, "--force"]); if (r?.error && !/not found|archived/i.test(String(r.error))) { paseo(["stop", rec.agentId]); paseo(["archive", rec.agentId]); } }
-  if (rec.wt) paseo(["worktree", "archive", rec.wt.name, "--cwd", rec.cwd]);
+  if (rec.wt) { if (rec.wt.own && rec.wt.path) removeOwnWorktree(rec.wt.path, rec.wt.name, rec.origCwd ?? rec.cwd); else paseo(["worktree", "archive", rec.wt.name, "--cwd", rec.cwd]); }
 }
 /** Parked and still unanswered after the park time: retire it. A later park (new parkedAt) or a reply (file gone) cancels this reap. */
 export function reapParked(paseo, agentId, parkedAt, dir = parkDir()) {
@@ -642,7 +666,7 @@ export function runRoute(o, paseo, routes, gate = runGate) {
     if (!o.ledgerDir || o.keep) return;
     const f = join(o.ledgerDir, `agents-${process.pid}.json`);
     if (!live.size && !wsOpen.size) { try { rmSync(f, { force: true }); } catch { /* gone */ } return; }
-    tryWriteState(f, { pid: process.pid, home: o.home ?? null, cwd: o.cwd, agents: [...live.values()].filter((v) => !v.run).map((v) => ({ id: v.id ?? null, wt: v.wt ? { name: v.wt.name } : null })), workspaces: [...wsOpen], runs: [...live.values()].some((v) => v.run) ? [rid] : [] }); // runs: a create call is in flight and its agent id is not known yet (found by the route/run label)
+    tryWriteState(f, { pid: process.pid, home: o.home ?? null, cwd: o.cwd, agents: [...live.values()].filter((v) => !v.run).map((v) => ({ id: v.id ?? null, wt: v.wt ? { name: v.wt.name, path: v.wt.path, own: v.wt.own === true } : null })), workspaces: [...wsOpen], runs: [...live.values()].some((v) => v.run) ? [rid] : [] }); // runs: a create call is in flight and its agent id is not known yet (found by the route/run label)
   };
   // A plain (non-worktree) run makes the daemon open a NEW local workspace per call even for a shared cwd, and nothing maps an agent back to it (paseo ls has no workspace id). So the route creates its workspace itself, runs in it with --workspace and archives exactly that id with its agent.
   const wsOf = new Map(), wsOpen = new Set(); // agentId -> workspaceId; workspaces created and not yet archived (also in the ledger, for a route that dies)
@@ -652,9 +676,9 @@ export function runRoute(o, paseo, routes, gate = runGate) {
   const retire = (id, wt, defer = false) => {
     if (o.keep) return;
     // finished route: free the slot first, archive later (guards.mjs spool; the slow daemon archive used to hold the slot 40-55 s per call). Failed attempts still retire in line.
-    if (defer && o.deferCleanup && o.ledgerDir && (id || wt)) { try { spoolCleanup(o.ledgerDir, { agentId: id ?? null, workspaceId: wsOf.get(id) ?? null, wt: wt ? { name: wt.name, path: wt.path } : null, cwd: o.cwd, home: o.home ?? null }); live.delete(id ?? "wt:" + wt?.name); if (id && wt) live.delete("wt:" + wt.name); wsOpen.delete(wsOf.get(id)); ledger(); return; } catch { /* spool unwritable: archive in line */ } }
+    if (defer && o.deferCleanup && o.ledgerDir && (id || wt)) { try { spoolCleanup(o.ledgerDir, { agentId: id ?? null, workspaceId: wsOf.get(id) ?? null, wt: wt ? { name: wt.name, path: wt.path, own: wt.own === true } : null, cwd: o.cwd, home: o.home ?? null }); live.delete(id ?? "wt:" + wt?.name); if (id && wt) live.delete("wt:" + wt.name); wsOpen.delete(wsOf.get(id)); ledger(); return; } catch { /* spool unwritable: archive in line */ } }
     if (id) { archive(id); archiveWs(wsOf.get(id)); }
-    if (wt) { const rows = paseo(["workspace", "ls", "--json"]); for (const w of Array.isArray(rows) ? rows : []) if (w.workspaceId && String(w.cwd ?? "").split("\\").join("/").toLowerCase() === wt.path.split("\\").join("/").toLowerCase()) paseo(["workspace", "archive", w.workspaceId]); paseo(["worktree", "archive", wt.name, "--cwd", o.cwd]); }
+    if (wt) { const rows = paseo(["workspace", "ls", "--json"]); for (const w of Array.isArray(rows) ? rows : []) if (w.workspaceId && String(w.cwd ?? "").split("\\").join("/").toLowerCase() === wt.path.split("\\").join("/").toLowerCase()) paseo(["workspace", "archive", w.workspaceId]); (wt.own ? removeOwnWorktree(wt.path, wt.name, o.cwd) : paseo(["worktree", "archive", wt.name, "--cwd", o.cwd])); }
     live.delete(id ?? "wt:" + wt?.name); if (id && wt) live.delete("wt:" + wt.name);
     dropProjects(wt); ledger();
   };
@@ -731,7 +755,7 @@ export function runRoute(o, paseo, routes, gate = runGate) {
       const c = createWorktree(paseo, o);
       if (c?.daemonBusy) { trace.push({ provider: prov, error: c.error }); break; } // the daemon, not this provider, is the bottleneck: the next provider would queue another create behind this one
       if (!c?.worktreePath || c.error) { trace.push({ provider: prov, error: "worktree create failed: " + String(c?.error ?? "no path returned").slice(0, 200) }); continue; }
-      wt = { name: c.name, path: c.worktreePath }; track(null, wt);
+      wt = { name: c.name, path: c.worktreePath, own: c.own === true }; track(null, wt);
       if (o.ledgerDir) recordHubWorktree(o.ledgerDir, c.worktreePath); // provably ours: the idle-workspace sweep may archive it (guards.mjs)
       args[2] = wt.path;
       pendingReq = { cmd: o.gate, base: o.base, extra: { readOnly: ro, maxLines: o.maxLines } };
@@ -753,7 +777,7 @@ export function runRoute(o, paseo, routes, gate = runGate) {
     // worktree runs: create without waiting (the create call is bounded by cliPaseo), then wait for the agent separately
     args.push("--no-wait"); // the create call is bounded by startLimitS; the answer is awaited separately with the attempt limit
     const guard = ro ? snapshot(o.cwd) : null;
-    let ws = null, wsCreateS = null; if (!o.worktree && !o.keep) { let g = null; try { g = o.ledgerDir ? acquireEntry({ dir: join(o.ledgerDir, "wtcreate"), max: 2, waitMs: createTimeoutS() * 1000 }) : { release() {} }; } catch { g = { release() {} }; } // same 2-at-once gate as worktree creates; never resent (a retry only queues a duplicate behind the stuck one: 16:37-16:47 09-11, 60 in flight)
+    let ws = null, wsCreateS = null; if (!o.worktree && !o.keep) { let g = null; try { g = o.ledgerDir ? acquireEntry({ dir: join(o.ledgerDir, "wtcreate"), max: wtCreateMax(), waitMs: createTimeoutS() * 1000 }) : { release() {} }; } catch { g = { release() {} }; } // same 2-at-once gate as worktree creates; never resent (a retry only queues a duplicate behind the stuck one: 16:37-16:47 09-11, 60 in flight)
       // 14-11: reuse the local workspace this cwd already has (25 duplicates of one folder filled the 20-workspace cap); a reused one is not ours to archive, the idle-local sweep drops it later
       const have = (() => { const r = paseo(["workspace", "ls", "--json"]); const key = (p) => String(p ?? "").split("\\").join("/").toLowerCase().replace(/\/+$/, ""); return Array.isArray(r) ? r.find((x) => x.workspaceId && x.isolation === "local" && key(x.cwd) === key(o.cwd)) : null; })();
       if (have) { args.push("--workspace", have.workspaceId); g?.release(); } else {
