@@ -108,7 +108,7 @@ test('the captured qwen 0.26.7 payload and streamed updates lose the "(openai)" 
   for (const [a, b] of [['Qwen3.8-27B(openai)', 'Qwen3.8-27B'], ['Qwen3.8-27B-NVFP-Cluster', 'Qwen3.8-27B-NVFP-Cluster'], ['qwen35-9b', 'qwen35-9b']]) assert.equal(cleanModelId(a), b);
 });
 
-test('mcp grant: granted servers are added to session/new, the hub preamble leads the first prompt, tool calls are logged; a nasty prompt arrives byte-for-byte', async () => {
+test('mcp grant: granted servers replace the daemon-injected ones in session/new, the hub preamble leads the first prompt, tool calls are logged; a nasty prompt arrives byte-for-byte', async () => {
   const input = new PassThrough(), output = new PassThrough(); const sent = [];
   const fake = { stdin: new PassThrough(), stdout: new PassThrough(), on() {}, kill() {} };
   fake.stdin.on('data', (d) => { for (const l of String(d).split('\n').filter(Boolean)) sent.push(JSON.parse(l)); });
@@ -124,10 +124,23 @@ test('mcp grant: granted servers are added to session/new, the hub preamble lead
   send({ id: 3, method: 'session/prompt', params: { sessionId: 'S', prompt: [{ type: 'text', text: 'again' }] } }); await wait();
   fake.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'S', update: { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp__swing__click', rawInput: { x: 1 } } } }) + '\n'); await wait();
   const sn = sent.find((m) => m.method === 'session/new');
-  assert.deepEqual(sn.params.mcpServers.map((x) => x.name), ['paseo', 'swing']);
+  assert.deepEqual(sn.params.mcpServers.map((x) => x.name), ['swing']);
   const p = sent.filter((m) => m.method === 'session/prompt');
   assert.equal(p[0].params.prompt[0].text, 'PRE\n'); assert.equal(p[0].params.prompt[1].text, nasty);
   assert.equal(p[1].params.prompt.length, 1); // preamble only once
   assert.match(readFileSync(log, 'utf8'), /mcp__swing__click/);
   input.end();
+});
+
+test('stdin EOF from the daemon ends an agent that ignores EOF, with its child, and done resolves (hubram: archived Qwen agents lingered)', async () => {
+  const code = `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});console.log(JSON.stringify({ready:c.pid}));setInterval(()=>{},1000);`;
+  let agentPid, childPid; const input = new PassThrough(), output = new PassThrough(); output.resume();
+  const ready = new Promise((res) => { output.on('data', (d) => { const m = /"ready":(\d+)/.exec(String(d)); if (m) res(Number(m[1])); }); });
+  const p = modeProxy({ input, output, graceMs: 300, spawnAgent: () => { const a = spawn(process.execPath, ['-e', code], { stdio: ['pipe', 'pipe', 'inherit'] }); agentPid = a.pid; return a; } });
+  childPid = await ready; const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  assert.ok(alive(agentPid) && alive(childPid));
+  input.end();
+  assert.equal(await Promise.race([p.done, new Promise((r) => setTimeout(() => r('timeout'), 20000))]), 0);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!alive(agentPid), 'agent ended'); assert.ok(!alive(childPid), 'its child ended');
 });

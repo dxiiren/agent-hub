@@ -49,6 +49,18 @@ test("(2) the slot is released the moment the route is done; the cleanup is spoo
   assert.equal(readdirSync(join(dir, "cleanup")).length, 0);
 });
 
+test("(2) a job whose repo folder is gone (requires a git repository) is done; a stale failing job is dropped, a fresh one stays", async () => {
+  const dir = tmp(); spoolCleanup(dir, { agentId: "g1", wt: { name: "route-g" }, cwd: "C:/gone" });
+  const run = async (a) => (a[0] === "worktree" ? { error: "Failed to list worktrees: Create worktree requires a git repository" } : {});
+  assert.deepEqual(await drainSpool({ runDir: dir, run, archiveAgent: async () => true }), ["g1"]);
+  const f = spoolCleanup(dir, { agentId: "g2" }); const j = JSON.parse(readFileSync(f, "utf8"));
+  writeFileSync(f, JSON.stringify({ ...j, at: Date.now() - 25 * 3600_000 })); // 25 h old, archive keeps failing
+  assert.deepEqual(await drainSpool({ runDir: dir, run: async () => ({}), archiveAgent: async () => false }), ["g2"]);
+  spoolCleanup(dir, { agentId: "g3" }); // fresh and failing: stays
+  assert.deepEqual(await drainSpool({ runDir: dir, run: async () => ({}), archiveAgent: async () => false }), []);
+  assert.equal(readdirSync(join(dir, "cleanup")).length, 1);
+});
+
 test("(2) a failed cleanup stays in the spool for the next pass", async () => {
   const dir = tmp(); spoolCleanup(dir, { agentId: "a2" });
   assert.deepEqual(await drainSpool({ runDir: dir, run: async () => ({}), archiveAgent: async () => false }), []);

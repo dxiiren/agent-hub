@@ -23,7 +23,9 @@ let down = await endpointDown(base, { f: authF });
 for (let i = 0; down && i < 3; i++) { await new Promise((r) => setTimeout(r, 5000)); down = await endpointDown(base, { f: authF }); }
 if (down) { process.stderr.write(down + String.fromCharCode(10)); proxy?.close(); process.exitCode = 75; } else {
 const model = await servedModel(base, { fallback, f: authF });
-const spawnQwen = (readOnly) => spawnSafe(bin, ['--acp', '--auth-type', 'openai', '--openai-base-url', base, '--openai-api-key', proxy ? proxy.secret : 'none', '--model', model],
+const spawnQwen = (readOnly) => spawnSafe(bin, ['--acp', '--auth-type', 'openai', '--openai-base-url', base, '--openai-api-key', proxy ? proxy.secret : 'none', '--model', model,
+  // 06-12 (hubram): the user's ~/.qwen/settings.json lists the agent-hub MCP server; qwen connected to it at start, failed after ~40 s and took 40-95 s to answer initialize + session/new (the hub's 60 s start limit: "failed to start", "timed out starting"). An agent never needs the hub's own MCP: only a server granted by `route --mcp` is allowed (12 s start).
+  '--allowed-mcp-server-names', ...['hub-none', ...(mcp.servers ?? []).map((x) => x.name)]],
   { stdio: ['pipe', 'pipe', 'inherit'], env: scrubKeyEnv(qwenEnv(process.env, readOnly)) });
 const mcp = grantFromEnv(process.env); // HUB_MCP = server NAMES only (set by `route --mcp`), resolved against the hub's own allowlist
 if (mcp.refused) { process.stderr.write('office-agent: ' + mcp.refused + String.fromCharCode(10)); proxy?.close(); process.exit(2); }

@@ -151,7 +151,7 @@ export function scanFolder(root, budget = { left: MAX_TOTAL }, depth = 0, rel = 
   const out = [];
   let ents = [];
   // symlinks are followed by real path; a folder already scanned (or being scanned) is skipped, which also breaks loops. pnpm node_modules is mostly links into its own .pnpm store, so each target is read once.
-  try { const real = realpathSync(root); const seen = (budget.seen ??= new Set()); if (seen.has(real)) return out; seen.add(real); } catch { return ["scan incomplete: cannot resolve folder " + (rel || ".")]; }
+  try { const real = realpathSync(root); const seen = (budget.seen ??= new Set()); if (seen.has(real)) return out; seen.add(real); } catch { return ["scan incomplete: cannot resolve folder " + (rel || root)]; } // HUBFIX5: name the real path (a bare "." hid that the gate folder itself was missing)
   try { ents = readdirSync(root, { withFileTypes: true }); } catch { return ["scan incomplete: cannot read folder " + (rel || ".")]; }
   for (const e of ents) {
     const f = join(root, e.name), label = rel + e.name;
@@ -254,6 +254,8 @@ export function gitSig(cwd, opts = {}) {
 export function runGate(cwd, opts = {}) {
   const { cmd, maxLines = 400, forbid = null, allow = null, base = null, requireBase = false } = opts;
   const reasons = [];
+  // HUBFIX5 (A): a gate folder that does not exist (worktree already removed, a path spelling the process cannot see) used to fall into the not-a-repo branch and report "scan incomplete: cannot resolve folder ." Say what is wrong; the scan itself is unchanged.
+  if (!existsSync(cwd)) return { status: "FAIL", noRepo: true, reasons: ["gate folder does not exist: " + cwd + " (the agent worktree was removed or is not visible to the gate; nothing was scanned)"], files: 0, changed: 0, ranCmd: false, ...(opts.readOnly ? { readOnly: true } : {}) };
   // read-only task: nothing may have changed (the caller compares gitSig before/after), so the diff, history and ignored-file scans have nothing to judge; only the gate command runs
   if (opts.readOnly) {
     if (cmd) { const r = spawnSync(cmd, { cwd, shell: true, encoding: "utf8", timeout: 120_000, env: GATE_ENV }); if (r.status !== 0) reasons.push(`gate cmd exit ${r.status}: ` + (r.stderr || r.stdout || "").trim().slice(-300)); }

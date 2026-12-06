@@ -22,7 +22,7 @@ import { endpointSkip } from "./endpoint.mjs";
 import { grantMcp, loadMcpAllow, MCP_ENV } from "./mcp-grant.mjs";
 import { runDir, readStateJson, tryWriteState, paseoHome } from "./runstate.mjs";
 import { acquireEntry, maxInFlight } from "./entry-gate.mjs";
-import { markOwned, markPending, clearPending, ghostOf } from "./owned.mjs";
+import { markOwned, markPending, clearPending, ghostOf, newNonce } from "./owned.mjs";
 import { recordHubWorktree, spoolCleanup, workspaceCapError } from "./guards.mjs";
 import { effectiveBudget, chainOrder, costGb, laptopNow, availableGb, dropWslCache, heldIn, kindOf } from "./budget.mjs";
 
@@ -251,11 +251,27 @@ export function unusableAnswer(text) {
   if (t.length < 1500 && /(couldn'?t|could not|can'?t|cannot|unable to|wasn'?t able to|not able to) (read|open|access|list)\b[^.]{0,80}\b(folder|director|files?|path)|read-only (task|hook)[^.]{0,60}(refus|denied|not allowed|blocked)|(refused|blocked|denied) by (a |the )?(PreToolUse )?hook/i.test(t)) return `the agent could not read its inputs: ${t.replace(/\s+/g, " ").slice(0, 120)}`;
   // HUBFIX4: a footer or a plan sentence is not a summary or a review. Real strings: "Skipped: I did not check for hidden characters ... Risk: none ..." (a plugin footer), "Plan mode is on, so I only read the file ... Lazy note: ...", "I'll review the diff...".
   if (t.length < 500 && /^(skipped|lazy note|not checked|risk|plan mode is on|i only read|note)\b/i.test(t)) return `the answer is only a status footer: ${t.replace(/\s+/g, " ").slice(0, 120)}`;
-  if (t.length < 300 && /^(i'?ll|i will|let me|i'm going to|i am going to|first,? i'?ll|now i'?ll|okay,? i'?ll)\b/i.test(t) && !/^\s*([-*]|\d+[.)])\s/m.test(t) && !/`/.test(t)) return `the answer is only a plan sentence: ${t.replace(/\s+/g, " ").slice(0, 120)}`;
+  if (t.length < 500 && /^(i'?ll|i will|let me|i'm going to|i am going to|first,? i'?ll|now i'?ll|okay,? i'?ll)\b/i.test(t) && /\b(read|check|review|look|examin|start|begin|open|explor|analy[sz]|go through|inspect|summari[sz])/i.test(t.slice(0, 60)) && (/(\.{3}|\u2026|:)\s*$/.test(t) || (t.length <= 120 && !t.includes(":"))) && t.split(/\r?\n/).filter(Boolean).length <= 3 && !/^\s*([-*]|\d+[.)])\s/m.test(t) && !/`/.test(t)) return `the answer is only a plan sentence: ${t.replace(/\s+/g, " ").slice(0, 120)}`;
   // HUBFIX4: a bare file/directory listing is not prose (prdraft 15-11: the first kang and nbq calls returned the folder listing instead of the PR description). Every non-empty line is a path-like token (extension, slash, or tree glyphs) and there is no sentence.
   { const ls = t.split(/\r?\n/).map((l) => l.trim()).filter(Boolean); if (ls.length >= 2 && ls.every(isListingLine)) return `the answer is only a file or directory listing: ${ls.slice(0, 4).join(", ").slice(0, 120)}`; }
   return "";
 }
+/** HUBFIX5 (E): read-only lanes get no shell (claude-clean runs --restricted, the Qwens read-only), so a task that needs `git log` or `git diff` of --cwd cannot be answered; it used to burn a provider run and come back as a failed answer (hubbulk PR bodies, 15-11). Returns the refusal text or "". shortcut: matches only an explicit `git <subcommand>` or "git history/diff"; a task worded without them still reaches a provider. */
+export function gitAskError(type, prompt, routes = {}) {
+  if (!readOnlyType(type, routes)) return "";
+  const m = /\bgit\s+(log|diff|show|status|blame|shortlog|rev-list|rev-parse|ls-files|branch|reflog|stash)\b|\bgit (history|diff|log)\b/i.exec(String(prompt ?? ""));
+  return m ? `this lane cannot run git (read-only agents have no shell, so "${m[0]}" cannot be run for you); run it yourself and pass the output as a file: ${m[0]} > out.txt, then agent-hub route ${type} "<task>" --file out.txt (at most 12000 bytes)` : "";
+}
+/** HUBFIX5 (C): an edit task runs in a worktree cut from HEAD, which holds none of the caller's uncommitted new files. Returns the files the task text names that exist in --cwd only as untracked or newly added (staged) files. */
+export function uncommittedNamed(prompt, cwd, run = (a) => spawnSync("git", ["-C", cwd, ...a], { encoding: "utf8", timeout: 20_000 })) {
+  const r = run(["status", "--porcelain", "-z", "--untracked-files=all"]);
+  if (r?.status !== 0 || typeof r.stdout !== "string") return [];
+  const paths = r.stdout.split(String.fromCharCode(0)).filter((e) => /^(\?\?|.A|A.) /.test(e)).map((e) => e.slice(3).split("\\").join("/"));
+  const toks = new Set(String(prompt ?? "").split(/[\s`'",;()<>\[\]]+/).map((t) => t.split("\\").join("/").replace(/^\.\//, "").replace(/[.:]+$/, "")).filter(Boolean));
+  return paths.filter((p) => [...toks].some((t) => t === p || (!t.includes("/") && t === p.split("/").pop()) || t.endsWith("/" + p)));
+}
+/** HUBFIX5 (C): the agent answered with a question (it was blocked, not done). */
+export const asksQuestion = (text) => { const t = String(text ?? "").trim(); const last = t.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() ?? ""; return /\?["')\]*_ ]*$/.test(last) || /\b(could you|can you|would you|please (provide|confirm|clarify|specify)|do you want|should i|which (file|one))\b/i.test(last); };
 /** Paseo prints these when an agent has no transcript yet; they are UI text, never an answer. */
 export const isEmptyState = (t) => /^\s*(no activity to display|no activity|nothing to display|no (messages|output|logs?)( yet| to display)?)\.?\s*$/i.test(String(t ?? ""));
 /** Attach `answer` (always present: "" plus `answerReason` when nothing could be read). The log is re-read once when its last line is a tool line or the text is empty: the final message may not be flushed yet. */
@@ -435,7 +451,8 @@ export function roProblem(cwd, { sig, guardHash } = {}) {
 export function callerGate(o, agentId, paseo, gate = runGate, routes = {}) {
   // `paseo ls` abbreviates the home folder as "~"
   // `paseo ls` can fail or miss the agent while the daemon is busy: fall back to the cwd the route started the agent in
-  const cwdOf = () => agentCwd(paseo, agentId) ?? o.knownCwd; // ONE `paseo ls` (it lists every agent; two in a row doubled the load on a busy daemon), then the cwd the route started the agent in
+  // HUBFIX5 (A): the folder that exists wins; `paseo ls` can name a spelling this process cannot open (junction, ~ form) while the folder the route started the agent in is fine
+  const cwdOf = () => { const l = agentCwd(paseo, agentId); return [l, o.knownCwd].find((c) => c && existsSync(c)) ?? l ?? o.knownCwd; }; // ONE `paseo ls` (it lists every agent; two in a row doubled the load on a busy daemon), then the cwd the route started the agent in
   const cwd = cwdOf();
   if (!cwd) return { status: "FAIL", reasons: ["agent cwd unknown: gate not run"], attempts: 0 };
   // a gate that saw no change at all is not a PASS for an edit task: the agent produced nothing (the fake gates of older callers carry no counts, so they are unaffected)
@@ -741,7 +758,7 @@ export function runRoute(o, paseo, routes, gate = runGate) {
       const have = (() => { const r = paseo(["workspace", "ls", "--json"]); const key = (p) => String(p ?? "").split("\\").join("/").toLowerCase().replace(/\/+$/, ""); return Array.isArray(r) ? r.find((x) => x.workspaceId && x.isolation === "local" && key(x.cwd) === key(o.cwd)) : null; })();
       if (have) { args.push("--workspace", have.workspaceId); g?.release(); } else {
       let c = null; if (g) { const tw = (o.now ?? Date.now)(); try { c = paseo(["workspace", "create", "--isolation", "local", "--path", o.cwd], { noRetry: true }); } finally { g.release(); wsCreateS = Math.round(((o.now ?? Date.now)() - tw) / 1000); } } if (c?.workspaceId && !c.error) { ws = c.workspaceId; wsOpen.add(ws); args.push("--workspace", ws); } } }
-    markPending(rid, args[2], ownDir()); // before the create call: the only thing that lets a later label lookup act on an agent whose id never came back
+    const nonce = newNonce(); args.push("--title", nonce); markPending(rid, args[2], ownDir(), Date.now(), nonce); // before the create call: the only thing that lets a later label lookup act on an agent whose id never came back
     live.set("run:" + rid, { run: true }); ledger(); // survives a hard kill while `paseo run` still waits and the agent id is unknown
     // HUBFIX3: a create that times out (saturated daemon) is retried with backoff, bounded (routes.createRetries, default 2); the half-made agent of a failed try is archived first. Still failing: the chain moves on. Each try and its seconds go in the trace (createTries).
     const ctries = []; let j;
@@ -754,6 +771,7 @@ export function runRoute(o, paseo, routes, gate = runGate) {
       { const r = paseo(["ls", "--label", `route/run=${rid}`]); for (const a of ghostOf(r, ghostArg())) { try { archive(a.id); } catch { /* the reaper retries */ } } }
       (o.sleep ?? ((ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)))(createBackoffMs(k, routes));
     }
+    if (j?.agentId) clearPending(rid, ownDir()); // the id came back: nothing is left to look for by label
     if (pendingReq && j?.agentId) writeRequest(o.gateDir ?? gateDir(), j.agentId, pendingReq.cmd, pendingReq.base, pendingReq.extra);
     live.delete("run:" + rid); if (ws && j?.agentId) wsOf.set(j.agentId, ws); else if (ws && !/^CREATE_TIMEOUT|^no answer in /.test(String(j?.error ?? ""))) archiveWs(ws); // no agent was made: nothing owns this workspace
     if (j?.agentId) { markOwned(j.agentId, { kind: "route", type: o.type, keep: !!o.keep, rid, session: o.session, dev: o.dev, caller: o.client, ...(labels.claude_session ? { claude_session: labels.claude_session } : {}) }, ownDir()); track(j.agentId, wt); try { o.onAgent?.(j.agentId); } catch { /* informational */ } } else { unnamed = true; ledger(); }
@@ -799,7 +817,10 @@ export function runRoute(o, paseo, routes, gate = runGate) {
       }
     }
     if (j.status === "completed" && ro && j.agentId) { // read-only: the answer is the product, so an empty or refusing one is a failed entry, not a result
-      const a = withAnswer({ agentId: j.agentId }, paseo, o.answerRetryMs); const bad = /^logs unreadable/.test(a.answerReason ?? "") ? "" : unusableAnswer(a.answer); // an unreadable log proves nothing: the result stands
+      // HUBFIX5 (B): an unreadable log used to leave the result standing, so a summarise that ran 9 min came back "completed" with an empty answer (hub d2aa80f8). The read is retried, and an answer that still cannot be read is a failed entry, never a result.
+      let a = withAnswer({ agentId: j.agentId }, paseo, o.answerRetryMs);
+      for (let k = 0; k < 2 && !a.answer && /^logs unreadable/.test(a.answerReason ?? ""); k++) { (o.sleep ?? ((ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)))(o.answerRetryMs === 0 ? 0 : 3000); a = withAnswer({ agentId: j.agentId }, paseo, o.answerRetryMs); }
+      const bad = !a.answer && /^logs unreadable/.test(a.answerReason ?? "") ? "the agent's answer could not be read (" + a.answerReason + ")" : unusableAnswer(a.answer);
       if (bad) { trace.push({ provider: prov, status: "error", error: bad + " (next provider tried)" }); retire(j.agentId, wt); continue; }
     }
     if (j.status === "completed") {
@@ -811,6 +832,8 @@ export function runRoute(o, paseo, routes, gate = runGate) {
       const pluginAttempts = (() => { try { return Number(loadState(o.gateDir ?? gateDir())[j.agentId]?.attempts) || 0; } catch { return 0; } })();
       g.attempts += pluginAttempts;
       trace.push({ provider: prov, gate: g.status, ...(g.reasons.length ? { reasons: g.reasons } : {}), attempts: g.attempts });
+      // HUBFIX5 (C): an edit agent that asked a question and changed nothing (qoder on seedmask, 15-11) failed; it falls to the next provider like any failed entry
+      if (!ro && g.status !== "PASS" && g.reasons.some((x) => /^no diff produced/.test(x))) { const q = withAnswer({ agentId: j.agentId }, paseo, o.answerRetryMs); if (asksQuestion(q.answer)) { trace.push({ provider: prov, status: "error", error: "the agent asked a question and produced no change: " + q.answer.replace(/\s+/g, " ").slice(-160) + " (next provider tried)" }); retire(j.agentId, wt); setMarker(o.marker, null); continue; } }
       return done(withAnswer({ used: prov, agentId: j.agentId, status: g.status === "PASS" ? "completed" : "gate-failed", gate: g, trace }, paseo, o.answerRetryMs), wt);
     }
     // a read-only agent stopped on a refused read may still have written an answer: keep it (the refusal stays in the trace) in case no entry completes
@@ -994,6 +1017,7 @@ function main(argv) {
   const [type, prompt0, ...rest] = argv; let prompt = prompt0;
   const opt = (n) => (rest.includes(n) ? rest[rest.indexOf(n) + 1] : undefined);
   if (!type || !prompt) { console.error('usage: route.mjs <type> "<prompt>" [--provider P/M] [--cwd D] [--gate CMD] [--mode M] [--new-workspace worktree|--in-place] [--session ID] [--dev D] [--client C] [--home H] [--keep] [--private-copy] [--max-lines N] [--file PATH ...]  |  route.mjs --status <agentId>'); console.error('read-only types (summarise, review): do not write into --cwd while the route runs (the guard fails it and names the changed path); write call output elsewhere'); return 2; }
+  { const ge = gitAskError(type, prompt, loadRoutes()); if (ge && !rest.includes("--file")) { console.error("route: " + ge); return 2; } } // HUBFIX5 (E): before anything is created, in well under 30 s
   const providerArg = pinBare(opt("--provider"), (m) => console.error(m));
   const home = absPath(opt("--home") ?? process.env.PASEO_HOME);
   let cwd = absPath(normCwd(opt("--cwd") ?? process.cwd()));
@@ -1048,6 +1072,10 @@ function main(argv) {
   { const bail = () => { for (const d of [...ACTIVE]) { try { d(); } catch { /* best effort */ } } }; process.on("exit", bail); for (const sg of ["SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"]) process.on(sg, () => process.exit(130)); } // Ctrl-C / kill: the exit handler archives what this route started
   // HUBFIX4 (D2): an edit task with neither --new-workspace worktree nor --in-place ran IN the caller's folder on providers whose default mode can write (qoder, qwen): the smoke test changed calc.py in --cwd and left __pycache__ there. The documented safe mode is the throwaway worktree, so it is the default for edit types in a git repo with a commit; nothing is written back to --cwd (the result names the worktree, branch and patch).
   const autoWorktree = wantsAutoWorktree(type, routes, rest, cwd);
+  if ((autoWorktree || rest.includes("--new-workspace")) && !readOnlyType(type, routes)) { // HUBFIX5 (C): fail fast when the task names a file the worktree will not contain
+    const un = uncommittedNamed(prompt, cwd);
+    if (un.length) { console.error(`route: the task names ${un.slice(0, 3).join(", ")}, which ${un.length > 1 ? "are" : "is"} uncommitted in --cwd; the hub worktree is cut from HEAD and will not contain ${un.length > 1 ? "them" : "it"}. Commit a WIP first (git add <file> && git commit -m wip), or pass --in-place on a clean tree.`); return 2; }
+  }
   if (autoWorktree) console.error("route: edit task without --new-workspace/--in-place: using a throwaway worktree (the result names the worktree, branch and patch; nothing is written back to --cwd; pass --in-place to edit --cwd directly)");
   const unmark = markActive(routes, providerArg, undefined, pstate, laptopNow());
   let res; const slotWaitUntil = Date.now() + (Number(process.env.AGENT_HUB_SLOT_WAIT_MIN) || 25) * 60_000;

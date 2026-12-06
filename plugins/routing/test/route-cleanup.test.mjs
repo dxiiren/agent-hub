@@ -22,6 +22,7 @@ const fake = (runs, extra = {}) => {
   };
   f.archived = archived; f.calls = calls; return f;
 };
+const titleOf = (p) => { const r = p.calls.find((c) => c[0] === "run"); return r?.[r.indexOf("--title") + 1]; };
 const archivesOf = (p) => [...new Set(p.archived)];
 
 test("ok exit archives its agent", () => {
@@ -56,7 +57,7 @@ test("a thrown exception mid-route still archives the agent (finally)", () => {
   assert.equal(ACTIVE.size, 0, "drain deregistered");
 });
 test("a create call with no agent id is found again by its route/run label and archived", () => {
-  const p = fake([{ error: "CREATE_TIMEOUT: x" }], { ls: (a) => (a.includes("--label") && /^route\/run=/.test(a[2]) ? [{ id: "GHOST", cwd: base.cwd, created: "just now" }] : []) });
+  const p = fake([{ error: "CREATE_TIMEOUT: x" }], { ls: (a) => (a.includes("--label") && /^route\/run=/.test(a[2]) ? [{ id: "GHOST", cwd: base.cwd, created: "just now", title: titleOf(p) }] : []) });
   runRoute({ ...base, provider: "codex/a" }, p, routes);
   assert.ok(archivesOf(p).includes("GHOST"));
 });
@@ -118,8 +119,8 @@ test("hard kill while `paseo run` still waits (agent id unknown): the ledger nam
   assert.equal(seen.runs.length, 1, "ledger written before the create call");
   assert.ok(!existsSync(join(dir, `agents-${process.pid}.json`)), "ledger removed once everything is archived");
   writeFileSync(join(dir, "agents-111.json"), JSON.stringify({ pid: 111, cwd: "/r", agents: [], runs: ["abcdef12"] }));
-  const pend = own({}); markPending("abcdef12", "/r", pend, Date.now() - 600_000);
-  const log = []; const run = async (a) => { log.push(a); return a[0] === "ls" && a[2] === "route/run=abcdef12" ? [{ id: "GHOST", cwd: "/r", created: "just now" }, { id: "FOREIGN", cwd: "/r", created: "3 days ago" }] : {}; };
+  const pend = own({}); markPending("abcdef12", "/r", pend, Date.now() - 600_000, "hub:n9");
+  const log = []; const run = async (a) => { log.push(a); return a[0] === "ls" && a[2] === "route/run=abcdef12" ? [{ id: "GHOST", cwd: "/r", created: "just now", title: "hub:n9" }, { id: "FOREIGN", cwd: "/r", created: "3 days ago" }] : {}; };
   assert.deepEqual(await reapDeadRoutes({ run, dir, dead: () => true, owned: pend }), ["GHOST"]);
   assert.ok(log.some((c) => c[0] === "archive" && c[1] === "GHOST"));
 });

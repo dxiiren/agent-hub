@@ -71,20 +71,20 @@ test("ghost lookup: no pending record at all fails closed", () => {
   assert.deepEqual(ghostOf([{ id: "g-0000001", cwd: "C:/work/repo", created: "1 minutes ago" }], { rid: "bbbbbbbb", dir: dir(), now: T0, log: quiet }), []);
 });
 test("ghost lookup: an agent created before the attempt started is not archived; one provably after is", () => {
-  const o = dir(); markPending("cccccccc", "C:/work/repo", o, T0);
-  const now = T0 + 2 * H;
-  const rows = [{ id: "old-00001", cwd: "C:/work/repo", created: "3 hours ago" }, { id: "edge-0001", cwd: "C:/work/repo", created: "2 hours ago" }, { id: "ghost-0001", cwd: "C:/work/repo", created: "10 minutes ago" }];
+  const o = dir(); markPending("cccccccc", "C:/work/repo", o, T0, "hub:n3");
+  const now = T0 + 15 * 60_000;
+  const rows = [{ id: "old-00001", cwd: "C:/work/repo", created: "3 hours ago", title: "hub:n3" }, { id: "edge-0001", cwd: "C:/work/repo", created: "20 minutes ago", title: "hub:n3" }, { id: "ghost-0001", cwd: "C:/work/repo", created: "10 minutes ago", title: "hub:n3" }];
   assert.deepEqual(ghostOf(rows, { rid: "cccccccc", dir: o, now, log: quiet }).map((a) => a.id), ["ghost-0001"]);
 });
 test("ghost lookup: cwd must equal the route's cwd exactly; empty and drive-root cwds are rejected", () => {
-  const o = dir(), now = T0 + H; const g = (cwd, rowCwd) => { markPending("dddddddd", cwd, o, T0); return ghostOf([{ id: "g-0000002", cwd: rowCwd, created: "1 minutes ago" }], { rid: "dddddddd", dir: o, now, log: quiet }).length; };
+  const o = dir(), now = T0 + 5 * 60_000; const g = (cwd, rowCwd) => { markPending("dddddddd", cwd, o, T0, "hub:n4"); return ghostOf([{ id: "g-0000002", cwd: rowCwd, created: "1 minutes ago", title: "hub:n4" }], { rid: "dddddddd", dir: o, now, log: quiet }).length; };
   assert.equal(g("C:/work/repo", "C:/work/repo/sub"), 0); assert.equal(g("C:/work/repo", "C:/work"), 0); assert.equal(g("C:/work/repo", "C:/work/repo"), 1);
   assert.equal(g("", ""), 0); assert.equal(g("C:/", "C:/"), 0); assert.equal(g("C:", "C:"), 0); assert.equal(g("/", "/"), 0);
 });
 test("ghost lookup: a record that binds the agent id to another route (or to a direct/doctor agent) blocks it", () => {
-  const o = dir(); markPending("eeeeeeee", "C:/work/repo", o, T0); markOwned("other-0001", { kind: "route", rid: "ffffffff" }, o); markOwned("drv-00001", { kind: "direct" }, o); markOwned("same-0001", { kind: "route", rid: "eeeeeeee" }, o);
-  const rows = ["other-0001", "drv-00001", "same-0001"].map((id) => ({ id, cwd: "C:/work/repo", created: "1 minutes ago" }));
-  assert.deepEqual(ghostOf(rows, { rid: "eeeeeeee", dir: o, now: T0 + H, log: quiet }).map((a) => a.id), ["same-0001"]);
+  const o = dir(); markPending("eeeeeeee", "C:/work/repo", o, T0, "hub:n6"); markOwned("other-0001", { kind: "route", rid: "ffffffff" }, o); markOwned("drv-00001", { kind: "direct" }, o); markOwned("same-0001", { kind: "route", rid: "eeeeeeee" }, o);
+  const rows = ["other-0001", "drv-00001", "same-0001"].map((id) => ({ id, cwd: "C:/work/repo", created: "1 minutes ago", name: "hub:n6" }));
+  assert.deepEqual(ghostOf(rows, { rid: "eeeeeeee", dir: o, now: T0 + 5 * 60_000, log: quiet }).map((a) => a.id), ["same-0001"]);
 });
 test("pending records: cleared when the route ends, expired ones are purged on the next write", () => {
   const o = dir(); markPending("11111111", "C:/a/b", o, T0); assert.ok(readPending("11111111", o));
@@ -95,11 +95,11 @@ test("pending records: cleared when the route ends, expired ones are purged on t
 test("dead-route reaper archives a ghost only with a pending record; a forged route/run on a foreign agent is left alone", async () => {
   const state = dir(), o = dir(); const { writeFileSync } = await import("node:fs");
   writeFileSync(join(state, "agents-1.json"), JSON.stringify({ pid: 1, cwd: "C:/work/repo", agents: [], workspaces: [], runs: ["aaaaaaaa"] }));
-  const ls = [{ id: "foreign-01", cwd: "C:/elsewhere", created: "1 minutes ago" }, { id: "recordless-1", cwd: "C:/work/repo", created: "9 days ago" }, { id: "ghost-0001", cwd: "C:/work/repo", created: "1 minutes ago" }];
+  const ls = [{ id: "foreign-01", cwd: "C:/elsewhere", created: "1 minutes ago" }, { id: "recordless-1", cwd: "C:/work/repo", created: "9 days ago" }, { id: "ghost-0001", cwd: "C:/work/repo", created: "115 minutes ago", title: "hub:n5" }];
   const log = []; const run = async (a) => { log.push(a); return a[0] === "ls" ? ls : {}; };
   assert.deepEqual(await reapDeadRoutes({ run, dir: state, dead: () => true, owned: o }), []); // no pending record: nothing
   writeFileSync(join(state, "agents-1.json"), JSON.stringify({ pid: 1, cwd: "C:/work/repo", agents: [], workspaces: [], runs: ["aaaaaaaa"] }));
-  markPending("aaaaaaaa", "C:/work/repo", o, Date.now() - 2 * H);
+  markPending("aaaaaaaa", "C:/work/repo", o, Date.now() - 2 * H, "hub:n5");
   assert.deepEqual(await reapDeadRoutes({ run, dir: state, dead: () => true, owned: o }), ["ghost-0001"]);
 });
 
@@ -113,4 +113,18 @@ test("usage: attribution follows the hub record, a forged label cannot move usag
 test("markOwned refuses an id that is not a plain agent id", () => {
   const o = dir(); assert.equal(markOwned("../evil", { kind: "route" }, o), false); assert.equal(readOwned("../evil", o), null);
   assert.equal(markOwned("ok-000001", { kind: "route", type: "x" }, o), true); assert.equal(readOwned("ok-000001", o).type, "x");
+});
+
+test("HUBFIX5 G: an agent with NO hub record and a forged route/run label is not owned, even in the same cwd, created after the start", () => {
+  const o = dir(); markPending("99999999", "C:/work/repo", o, T0, "hub:secret");
+  const rows = [{ id: "forged-001", cwd: "C:/work/repo", created: "1 minutes ago", title: "hub:guess" }, { id: "forged-002", cwd: "C:/work/repo", created: "1 minutes ago" }];
+  assert.deepEqual(ghostOf(rows, { rid: "99999999", dir: o, now: T0 + 5 * 60_000, log: quiet }), []);
+  assert.deepEqual(ghostOf([{ id: "ok-000001", cwd: "C:/work/repo", created: "1 minutes ago", title: "hub:secret" }], { rid: "99999999", dir: o, now: T0 + 5 * 60_000, log: quiet }).map((a) => a.id), ["ok-000001"]);
+});
+test("HUBFIX5 G: a pending record without a nonce owns nothing; a direct record never counts for a route; created long after the window is skipped", () => {
+  const o = dir(); markPending("88888888", "C:/work/repo", o, T0);
+  assert.deepEqual(ghostOf([{ id: "a-0000001", cwd: "C:/work/repo", created: "1 minutes ago", title: "x" }], { rid: "88888888", dir: o, now: T0 + 60_000, log: quiet }), []);
+  markPending("77777777", "C:/work/repo", o, T0, "hub:n7"); markOwned("d-0000001", { kind: "direct", rid: "77777777" }, o);
+  assert.deepEqual(ghostOf([{ id: "d-0000001", cwd: "C:/work/repo", created: "1 minutes ago", title: "hub:n7" }], { rid: "77777777", dir: o, now: T0 + 60_000, log: quiet }), []);
+  assert.deepEqual(ghostOf([{ id: "late-0001", cwd: "C:/work/repo", created: "5 minutes ago", title: "hub:n7" }], { rid: "77777777", dir: o, now: T0 + 3 * H, log: quiet }), []);
 });

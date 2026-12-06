@@ -3,6 +3,7 @@
 // modes, and when Paseo selects it (session/set_mode, before the first prompt) it restarts qwen with the read-only settings,
 // replays initialize + session/new, and keeps talking to Paseo under the original session id. One provider entry per endpoint.
 import { createInterface } from 'node:readline';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { appendFileSync } from 'node:fs';
 import { runDir, tryWriteState, readStateJson } from './runstate.mjs';
@@ -43,12 +44,20 @@ export function cleanUpdate(u, back) {
 const NL = String.fromCharCode(10);
 const lines = (stream, fn) => createInterface({ input: stream, crlfDelay: Infinity }).on('line', fn);
 
+/** End a child and everything it spawned: Windows has no process groups, so walk the children by exact pid with Stop-Process (the pid is the agent this proxy started). */
+export function killTree(c) {
+  try {
+    if (process.platform === 'win32') spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', `function K($i){ Get-CimInstance Win32_Process -Filter "ParentProcessId=$i" | ForEach-Object { K $_.ProcessId }; Stop-Process -Id $i -Force -ErrorAction SilentlyContinue }; K ${Number(c.pid)}`], { windowsHide: true, timeout: 30000 });
+    else c.kill('SIGKILL');
+  } catch { /* gone */ }
+}
+
 /**
  * spawnAgent(readOnly) -> child process (stdin/stdout pipes). initialReadOnly = a legacy "-ro" twin entry: read-only from the start.
  * beforeForward(line) / onAgentLine(line): optional hooks (the laptop launcher starts its model server on the first prompt).
  * Returns { done } resolving with the agent's exit code.
  */
-export function modeProxy({ spawnAgent, input = process.stdin, output = process.stdout, initialReadOnly = false, roBaseMode = 'plan', beforeForward, onAgentLine, timeoutMs = 60000, mcp = null, allowRo = true, toolLog = null }) {
+export function modeProxy({ spawnAgent, input = process.stdin, output = process.stdout, initialReadOnly = false, roBaseMode = 'plan', beforeForward, onAgentLine, timeoutMs = 60000, graceMs = 3000, mcp = null, allowRo = true, toolLog = null }) {
   let sessBase = null, agent = null, models = new Map(), known = new Set(), ro = false, gen = 0, prompted = false, init = null, sess = null, outer = null, inner = null, awaiting = null, hub = 0;
   const waits = new Map();
   let exit; const done = new Promise((r) => { exit = r; });
@@ -96,7 +105,8 @@ export function modeProxy({ spawnAgent, input = process.stdin, output = process.
     await rpc('session/set_mode', { sessionId: inner, modeId: roBaseMode });
   }
   // granted MCP servers (names resolved by the hub's own allowlist, never from the caller) join the session's own list; a read-only session gets none
-  const grant = (m) => { if (!mcp?.servers?.length || ro) return; const have = Array.isArray(m.params.mcpServers) ? m.params.mcpServers : []; m.params.mcpServers = [...have.filter((x) => !mcp.servers.some((g) => g.name === x?.name)), ...mcp.servers]; };
+  // 06-12 (hubram): the daemon injects its own MCP servers (Paseo agents + browser tools, `injectIntoAgents`) into every session/new; qwen connects to each before it answers, and while the daemon is busy that took 40-95 s (> the 60 s start limit). A hub worker never needs them (no recursion): only the servers granted by `route --mcp` are passed.
+  const grant = (m) => { m.params.mcpServers = mcp?.servers?.length && !ro ? [...mcp.servers] : []; };
   // per-call tool log (provider-side tool_call updates) so unsafe clicks of a free lane can be audited afterwards
   const logTool = (u) => { if (!toolLog || !u || (u.sessionUpdate !== 'tool_call' && u.sessionUpdate !== 'tool_call_update')) return; try { appendFileSync(toolLog, JSON.stringify({ t: new Date().toISOString(), kind: u.sessionUpdate, id: u.toolCallId, title: u.title, status: u.status, input: u.rawInput }) + NL); } catch { /* best effort */ } };
   const reply = (id, result) => toClient({ jsonrpc: '2.0', id, result });
@@ -126,6 +136,10 @@ export function modeProxy({ spawnAgent, input = process.stdin, output = process.
   start(initialReadOnly); // eager: Paseo's first message (initialize) arrives at once, and a launcher with no ACP client still runs its agent
   let chain = Promise.resolve();
   lines(input, (l) => { if (l.trim()) chain = chain.then(() => fromClient(l)).catch((e) => process.stderr.write(`acp-proxy: ${e.message}${NL}`)); });
-  input.on('end', () => chain.then(() => agent?.stdin.end()));
+  // 06-12 (hubram): the daemon archives an agent by closing the launcher's stdin; qwen (cli-entry -> cli.js -> cli.js) does not exit on stdin EOF, so every archived Qwen agent kept ~450 MB (launcher + 3 node
+  // processes) until the daemon restarted (116 node.exe, 8.9 GB). After the EOF, give the agent `graceMs` to leave by itself, then end its whole process tree and finish.
+  const finish = () => { const a = agent; if (!a || a.exitCode !== null) return; const t = setTimeout(() => { killTree(a); exit(0); }, graceMs); t.unref?.(); a.once('exit', () => clearTimeout(t)); };
+  input.on('end', () => chain.then(() => { agent?.stdin.end(); finish(); }));
+  input.on('close', () => chain.then(finish));
   return { done, kill: () => agent?.kill() };
 }
