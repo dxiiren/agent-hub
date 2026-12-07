@@ -208,6 +208,7 @@ export async function reapOnce({ run, env = process.env, home = env.PASEO_HOME, 
   let spooled = [], stuck = []; // guards.mjs: off-slot cleanup of finished routes, and slots held by routes whose agents went silent
   if (!opts.dry) { try { spooled = await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent, removeOwn: removeOwnWorktree }); } catch { /* next pass */ } try { stuck = await reapStuckRoutes({ runDir: runDir(), run, archiveAgent }); } catch { /* next pass */ } }
   let dupes = []; if (!opts.dry && opts.dupes !== false) { try { dupes = (await archivePermanentDuplicates({ run, home })).archived; } catch { /* next pass */ } } // duplicate records of a permanent folder (the folder is never touched)
+  if (!opts.dry && opts.dupes !== false) { try { dupes = dupes.concat((await archiveBusyCwdDuplicates({ run, ...(home ? { home } : {}) })).archived); } catch { /* next pass */ } } // stale duplicate records of a busy lane folder (07-12: 6 per lane hit the workspace cap); the folder is never touched
   return { dead, ...fin, ghosts: ghosts.archived, folders: folders.removed, dupes, ...(ghosts.failed ? { ghostsFailed: ghosts.failed } : {}), spooled, stuck };
 }
 
