@@ -14,7 +14,7 @@ import { listState, readStateJson, runDir } from "./runstate.mjs";
 import { sweepDead } from "./entry-gate.mjs";
 import { ownedDir, readOwned, ghostOf, clearPending } from "./owned.mjs";
 import { spawnSyncSafe } from "./spawn-safe.mjs";
-import { PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, reprobeErrorProviders } from "./guards.mjs";
+import { PERMANENT, healWorkspaces, archiveIdleLocalWorkspaces, drainSpool, spoolStats, reapStuckRoutes, sweepIdleWorkspaces, sweepRegistryOffline, pruneArchivedOffline, archivePermanentDuplicates, archiveBusyCwdDuplicates, reprobeErrorProviders } from "./guards.mjs";
 import { removeOwnWorktree } from "./own-worktree.mjs";
 
 const FINISHED = /^(idle|closed|error|completed|stopped|failed)$/i;
@@ -208,6 +208,7 @@ export async function reapOnce({ run, env = process.env, home = env.PASEO_HOME, 
   let spooled = [], stuck = []; // guards.mjs: off-slot cleanup of finished routes, and slots held by routes whose agents went silent
   if (!opts.dry) { try { spooled = await drainSpool({ runDir: runDir(), run, archiveAgent, stopAgent, removeOwn: removeOwnWorktree }); } catch { /* next pass */ } try { stuck = await reapStuckRoutes({ runDir: runDir(), run, archiveAgent }); } catch { /* next pass */ } }
   let dupes = []; if (!opts.dry && opts.dupes !== false) { try { dupes = (await archivePermanentDuplicates({ run, home })).archived; } catch { /* next pass */ } } // duplicate records of a permanent folder (the folder is never touched)
+  if (!opts.dry && opts.dupes !== false) { try { dupes = dupes.concat((await archiveBusyCwdDuplicates({ run, ...(home ? { home } : {}) })).archived); } catch { /* next pass */ } } // stale duplicate records of a busy lane folder (07-12: 6 per lane hit the workspace cap); the folder is never touched
   return { dead, ...fin, ghosts: ghosts.archived, folders: folders.removed, dupes, ...(ghosts.failed ? { ghostsFailed: ghosts.failed } : {}), spooled, stuck };
 }
 
@@ -224,7 +225,7 @@ export function startReaper({ run, everyMs = REAP_EVERY_MS, log = (m) => console
   };
   const t = setInterval(tick, everyMs); t.unref?.();
   let sbusy = false; // workspace sweep every 10 min (guards.mjs): idle, clean worktree workspaces; the cap in route.mjs refuses routes over 20
-  const sweep = async () => { if (sbusy) return; sbusy = true; try { const r = await sweepIdleWorkspaces({ run, runDir: runDir(), log }); if (r.archived.length) log(`agent-hub reaper: archived ${r.archived.length} idle workspace(s)`); const l = await archiveIdleLocalWorkspaces({ run, log }); if (l.length) log(`agent-hub reaper: archived ${l.length} idle local workspace(s)`); const d = await archivePermanentDuplicates({ run, log }); if (d.archived.length) log(`agent-hub reaper: archived ${d.archived.length} duplicate record(s) of a permanent folder`); await reprobeErrorProviders({ run, log }); await discoverEndpoints(log); } catch (e) { log("agent-hub reaper sweep: " + String(e?.message ?? e)); } finally { sbusy = false; } };
+  const sweep = async () => { if (sbusy) return; sbusy = true; try { const r = await sweepIdleWorkspaces({ run, runDir: runDir(), log }); if (r.archived.length) log(`agent-hub reaper: archived ${r.archived.length} idle workspace(s)`); const l = await archiveIdleLocalWorkspaces({ run, log }); if (l.length) log(`agent-hub reaper: archived ${l.length} idle local workspace(s)`); const bd = await archiveBusyCwdDuplicates({ run, log }); if (bd.archived.length) log(`agent-hub reaper: archived ${bd.archived.length} duplicate record(s) of busy folders`); const d = await archivePermanentDuplicates({ run, log }); if (d.archived.length) log(`agent-hub reaper: archived ${d.archived.length} duplicate record(s) of a permanent folder`); await reprobeErrorProviders({ run, log }); await discoverEndpoints(log); } catch (e) { log("agent-hub reaper sweep: " + String(e?.message ?? e)); } finally { sbusy = false; } };
   const t2 = setInterval(sweep, 10 * 60_000); t2.unref?.();
   const t3 = setTimeout(() => discoverEndpoints(log), 60_000); t3.unref?.(); // after a daemon start: repoint office providers that moved
   return () => { clearInterval(t); clearInterval(t2); clearTimeout(t3); };
@@ -259,7 +260,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   if (a.includes("--reprobe")) { console.log(JSON.stringify({ probed: await reprobeErrorProviders({ run, log: console.log }) })); process.exit(0); }
   if (a.includes("--dedupe-permanent")) { const r = await archivePermanentDuplicates({ run, dry, log: console.log }); console.log(JSON.stringify(r)); process.exit(0); }
   if (a.includes("--heal-cap")) { const r = await healWorkspaces({ run, runDir: runDir(), log: console.log }); console.log(JSON.stringify(r)); process.exit(0); } // route.mjs calls this once when the workspace cap would refuse a route
-  if (a.includes("--sweep")) { const r = await sweepIdleWorkspaces({ run, runDir: runDir(), dry, idleS: opt("--idle") ? parseAge(opt("--idle")) : undefined, log: console.log }); console.log(JSON.stringify({ archived: r.archived, skipped: r.skipped.length, failed: r.failed })); process.exit(0); }
+  if (a.includes("--sweep")) { const r = await sweepIdleWorkspaces({ run, runDir: runDir(), dry, idleS: opt("--idle") ? parseAge(opt("--idle")) : undefined, log: console.log }); const bd = await archiveBusyCwdDuplicates({ run, dry, log: console.log }); console.log(JSON.stringify({ archived: r.archived, skipped: r.skipped.length, failed: r.failed, busyDuplicates: bd })); process.exit(0); }
   if (a.includes("--once") || dry) { const r = await reapOnce({ run, olderThan, dry }); console.log(JSON.stringify(r)); process.exit(0); }
   startReaper({ run, olderThan, everyMs: (opt("--every") ? parseAge(opt("--every")) : REAP_EVERY_MS / 1000) * 1000, log: console.log }); // the interval is unref'd, so hold the process open
   setInterval(() => {}, 1 << 30);

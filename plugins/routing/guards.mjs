@@ -133,7 +133,8 @@ export async function archiveIdleLocalWorkspaces({ run, dry = false, log = () =>
 export async function healWorkspaces({ run, runDir = null, idleS = 5 * 60, log = () => {} }) {
   const local = await archiveIdleLocalWorkspaces({ run, log });
   const w = await sweepIdleWorkspaces({ run, runDir, idleS, log });
-  return { local: local.length, worktree: w.archived.length };
+  const d = await archiveBusyCwdDuplicates({ run, log }).catch(() => ({ archived: [] }));
+  return { local: local.length, worktree: w.archived.length + d.archived.length };
 }
 
 /**
@@ -164,6 +165,51 @@ export async function archivePermanentDuplicates({ run, home = process.env.PASEO
       if (!exists(w.cwd)) { out.failed = "FOLDER GONE after archive: stopped " + w.cwd; break; }
     }
     if (out.failed) break;
+  }
+  return out;
+}
+
+/**
+ * Stale duplicate records of a BUSY cwd (07-12-2026: lane folders had 6 records each, only one held the running agent; sweepIdleWorkspaces skips a cwd with a running agent and the dup branch needs a non-busy cwd, so the
+ * duplicates piled up to WORKSPACE_CAP). The agent -> workspace mapping is read from <home>/agents/<cwd-slug>/<agentId>.json (workspaceId, archivedAt, lastStatus). For a cwd with 2+ records, every record that holds NO live
+ * (unarchived, unfinished) agent is archived and the record(s) that do are kept. Never: a permanent folder, a record the registry does not prove user-owned (isPaseoOwnedWorktree === false: archive then drops only the record),
+ * a record younger than `minAgeS`, a group whose live agent names a record that is not listed. Fail closed: unreadable agent mapping / registry / lists = nothing archived. A result that says removedDirectory:true, or a folder
+ * that vanished, stops the pass. -> { archived: [ids], kept: [ids], skipped: [why], failed }
+ */
+export async function archiveBusyCwdDuplicates({ run, home = process.env.PASEO_HOME || join(homedir(), ".paseo"), dry = false, now = Date.now, minAgeS = 120, exists = existsSync,
+  readAgents = () => { const d = join(home, "agents"), out = []; for (const slug of readdirSync(d)) { let fs; try { fs = readdirSync(join(d, slug)); } catch { continue; } for (const f of fs) if (f.endsWith(".json")) out.push(JSON.parse(readFileSync(join(d, slug, f), "utf8"))); } return out; },
+  readRegistry = () => JSON.parse(readFileSync(join(home, "projects", "workspaces.json"), "utf8")), log = () => {} }) {
+  const out = { archived: [], kept: [], skipped: [], failed: null };
+  const safe = async (a) => { try { return await run(a); } catch (e) { return { error: String(e?.message ?? e) }; } };
+  const rows = await safe(["workspace", "ls", "--json"]); if (!Array.isArray(rows)) { out.failed = "workspace list unreadable"; return out; }
+  const daemonAgents = await safe(["ls"]); if (!Array.isArray(daemonAgents)) { out.failed = "agent list unreadable (fail closed)"; return out; }
+  let agents; try { agents = readAgents(); if (!Array.isArray(agents)) throw new Error("not a list"); } catch (e) { out.failed = "agent mapping unreadable (fail closed): " + String(e?.message ?? e).slice(0, 80); return out; }
+  const reg = {}; try { const r = readRegistry(); for (const w of Array.isArray(r) ? r : Object.values(r.workspaces ?? r)) if (w?.workspaceId) reg[w.workspaceId] = w; } catch { out.failed = "registry unreadable (fail closed)"; return out; }
+  const home_ = norm(process.env.USERPROFILE || process.env.HOME || ""), cwdKey = (c) => norm(c).replace(/^~(?=\/)/, home_);
+  const busyCwd = new Set(daemonAgents.filter((a) => !FINISHED.test(String(a.status ?? ""))).map((a) => cwdKey(a.cwd ?? "")));
+  const live = new Set(agents.filter((a) => a?.workspaceId && !a.archivedAt && !FINISHED.test(String(a.lastStatus ?? "closed"))).map((a) => a.workspaceId));
+  const groups = new Map();
+  for (const w of rows) if (w.workspaceId && w.cwd) { const k = cwdKey(w.cwd); (groups.get(k) ?? groups.set(k, []).get(k)).push(w); }
+  for (const [k, list] of groups) {
+    if (list.length < 2 || !busyCwd.has(k)) continue;
+    const cwd = String(list[0].cwd);
+    if (PERMANENT.test(k)) { out.skipped.push(`${k}: permanent folder`); continue; }
+    const keep = list.filter((w) => live.has(w.workspaceId));
+    if (!keep.length) { out.skipped.push(`${k}: a running agent exists but no listed record holds one (mapping unproven)`); continue; }
+    if ([...live].some((id) => !list.some((w) => w.workspaceId === id) && agents.some((a) => a.workspaceId === id && cwdKey(a.cwd ?? "") === k))) { out.skipped.push(`${k}: a live agent names an unlisted record`); continue; }
+    for (const w of keep) out.kept.push(w.workspaceId);
+    for (const w of list) {
+      if (live.has(w.workspaceId)) continue;
+      const r = reg[w.workspaceId];
+      if (!r || r.isPaseoOwnedWorktree !== false) { out.skipped.push(`${w.workspaceId}: not proven user-owned`); continue; }
+      const age = (now() - Date.parse(r.createdAt)) / 1000; if (!(age >= minAgeS)) { out.skipped.push(`${w.workspaceId}: too young or age unknown`); continue; }
+      if (!exists(w.cwd)) { out.skipped.push(`${w.workspaceId}: folder missing`); continue; }
+      if (dry) { out.archived.push(w.workspaceId); continue; }
+      const a = await safe(["workspace", "archive", w.workspaceId, "--json"]);
+      if (a?.error && !/not found|archived|timeout/i.test(JSON.stringify(a.error))) { out.failed = JSON.stringify(a.error).slice(0, 160); return out; }
+      out.archived.push(w.workspaceId); log(`archived duplicate record ${w.workspaceId} of busy cwd ${cwd}`);
+      if (/"removedDirectory"\s*:\s*true/.test(JSON.stringify(a ?? "")) || !exists(cwd)) { out.failed = "FOLDER GONE or removedDirectory after archive: stopped " + cwd; return out; }
+    }
   }
   return out;
 }
