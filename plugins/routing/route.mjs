@@ -1043,7 +1043,6 @@ function main(argv) {
     try { migrate(); } catch { /* best effort */ }
     const res = runReply(id, text, withRetry(cliPaseo(home)), loadRoutes(), { dir: parkDir(home) });
     console.log(JSON.stringify(res));
-  entry.release(); // the answer is out: free the hub slot now, the archive runs off-slot in a detached worker (and the reaper drains the same spool if this one dies)
   try { spawn(process.execPath, [fileURLToPath(new URL("./reaper.mjs", import.meta.url)), "--spool", ...(home ? ["--home", home] : [])], { detached: true, stdio: "ignore", windowsHide: true }).unref(); } catch { /* the reaper drains it */ }
   if (!res.used && !res.status && (res.trace ?? []).every((t) => t.skip || t.error)) console.error(`route: no provider took this ${type} task (see trace). summarise/review run only on providers with an enforced read guard (a Qwen Code endpoint or claude-clean): add one with agent-hub provider add <name> --kind qwen-code --url <base>/v1 --model <id> --routes ${type}. code-edit works with codex or claude and needs --new-workspace worktree.`);
     return res.status === "completed" ? 0 : res.status === "asking" ? 3 : 1;
